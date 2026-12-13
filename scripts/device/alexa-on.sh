@@ -9,7 +9,7 @@ case ":$PATH:" in *:/data/local/hassmic/tb:*) ;; *)
         PATH=$PATH:$_tb
     fi;; esac
 pkill hassmic; pkill mixcap; pkill mixplay
-rm -f /data/misc/avahi/services/hassmic.service
+rm -f /data/misc/avahi/services/hassmic.service /data/misc/avahi/services/hassmic-plugin-*.service
 command -v ledctrl > /dev/null && ledctrl -c
 for s in $UPDATE_SERVICES $BT_SERVICE; do start $s; done
 [ -n "$ALEXA_PROP" ] && setprop $ALEXA_PROP 1     # init trigger starts the Alexa services ($ALEXA_SERVICES)

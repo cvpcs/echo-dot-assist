@@ -74,6 +74,8 @@ struct proto {
     /* may be NULL: the IPv4 addresses (network order) of Home Assistant's links, at most max: the keyed ones where a
      * device key is set, else every subscribed one (radio.c lets these in) */
     int (*peers)(uint32_t *addr, int max);
+    int (*key_refused)(void);                   /* may be NULL: 1 while Home Assistant's link is up that sent the device
+                                                 * key over plaintext and was refused (before 2026.8: issue #310) */
 };
 extern const struct proto proto_wyoming, proto_esphome;
 
@@ -126,7 +128,7 @@ int core_no_speech(void);               /* 1: it ended the run, as core_error */
  * soft mute that can be undone remotely, its state shows latch OR soft mute, and unmuting with the button clears both. */
 int  core_soft_mute(int set);                    /* set: 0/1, or -1 to only read */
 int  core_muted(void);                           /* effective */
-int  core_wake_sound(int set);                   /* same convention: the wake sound only, one's own or Alexa's stays chosen */
+int  core_wake_sound(int set);                   /* 0 off, 1 on, 2 after a pause only (wakeauto.h), -1 reads: the wake sound only, one's own or Alexa's stays chosen */
 int  core_sound_on(int s, int set);              /* sounds.h's sound has its switch on: set 0/1, or -1 to only read */
 int  core_wake_in_request(int set);              /* the request's audio from the wake word on, not after it; -1 reads */
 int  core_end_of_request(int set);               /* the end of a request heard on the Echo (micend.h: MICEND_*), -1 reads */
@@ -190,6 +192,7 @@ void core_wake_engines_fresh(void);
  * Amazon's wake word stands in; 2: it is installed and down, and nothing listens for a wake word.  why: for the page */
 int  core_wake_problem(char *why, size_t cap);
 int  core_ha_keyed(void);                       /* proto->keyed, takes the lock: 1 keyed, 0 not yet, -1 no such thing */
+int  core_ha_key_refused(void);                 /* proto->key_refused, takes the lock: 1 = Home Assistant before 2026.8 */
 int  core_wake_plugin(char *id, size_t cap);           /* the engine is a plugin: 1 and which; no lock held */
 int  core_wake_problem_held(char *why, size_t cap);     /* the same with the lock held */
 const char *core_wake_refused(void);             /* lock held: why the last core_wake_engine(set) did not take */
