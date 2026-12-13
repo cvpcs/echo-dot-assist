@@ -659,11 +659,17 @@ static void wake_words_scan(void)
     }
     if (wake_engine == WAKE_MWW) {
         mww_words_scan();
-        if (!n_wake_words) { fprintf(stderr, "wake word: no microWakeWord model, back to Amazon's engine\n"); wake_engine = wake_listed = WAKE_AMAZON; }
-        else m_arg = NULL;
+        if (!n_wake_words) {
+            fprintf(stderr, "wake word: no microWakeWord model%s\n",
+                    board.no_wake_engine ? ", and this Echo has no wake word engine of its own: nothing listens for a word"
+                                         : ", back to Amazon's engine");
+            wake_engine = wake_listed = WAKE_AMAZON;
+        } else m_arg = NULL;
     }
-    if (wake_listed == WAKE_AMAZON) wake_word_add(board.wake_id, board.wake_manifest);      /* the firmware's own: always there */
-    if (wake_listed == WAKE_AMAZON && (d = opendir(models_dir()))) {
+    /* board.no_wake_engine (kyanite): the firmware names no wake word engine and has no microphones, so there is no word
+     * of Amazon's to list - what listens here is Home Assistant's (main()), a microWakeWord model, or a plugin's */
+    if (wake_listed == WAKE_AMAZON && !board.no_wake_engine) wake_word_add(board.wake_id, board.wake_manifest);   /* the firmware's own: always there */
+    if (wake_listed == WAKE_AMAZON && !board.no_wake_engine && (d = opendir(models_dir()))) {
         while ((e = readdir(d))) {
             if (e->d_name[0] == '.') continue;
             snprintf(path, sizeof path, "%s/%s/pryon.manifest", models_dir(), e->d_name);
@@ -789,7 +795,15 @@ int core_wake_problem_held(char *why, size_t cap)
     if (!why) { why = none; cap = sizeof none; }
     if (cap) why[0] = 0;
     snprintf(id, sizeof id, "%s", core_local_wake && wake_next < 0 && wake_engine == WAKE_PLUGIN ? wake_plug : "");
-    if (!id[0]) return 0;
+    if (!id[0]) {
+        /* no engine in this model's firmware and nothing the owner added to listen with (wake_words_scan): the words say
+         * what to do, since there is no Amazon word to fall back to here */
+        if (core_local_wake && board.no_wake_engine && !n_wake_words) {
+            snprintf(why, cap, "This Echo has no wake word engine of its own, and neither a microWakeWord model nor a wake word plugin is here, so nothing listens for a wake word. Choose Home Assistant's wake word engine, add a model on the Wake word page, or install a wake word plugin.");
+            return 2;
+        }
+        return 0;
+    }
     st = plugin_wake_state(id);
     if (st == PLUGIN_WAKE_UP && plugin_wake_listening(id)) return 0;
     plugin_wake_why(id, w, sizeof w);
@@ -883,6 +897,11 @@ int core_wake_engine(int set)
     if (set >= WAKE_PLUGIN) {
         static char why[400];
         if (ps_engine_refused(wake_eng_names[set] + 7, why, sizeof why)) { wake_refused = why; fprintf(stderr, "wake word: %s\n", why); return cur; }
+    }
+    /* nothing to listen with Amazon's word on such a model: the page would leave the assistant deaf */
+    if (set == WAKE_AMAZON && board.no_wake_engine) {
+        wake_refused = "this Echo has no wake word engine of its own: choose Home Assistant's, a wake word plugin, or microWakeWord";
+        fprintf(stderr, "wake word: %s\n", wake_refused); return cur;
     }
     if (set == WAKE_MWW && !mww_list(&one, 1)) {
         wake_refused = "no microWakeWord model on this Echo yet: add one first";
@@ -4832,7 +4851,19 @@ int main(int argc, char **argv)
       state_file(p, sizeof p, "node"); unlink(p); }
     if (!print_mdns) fprintf(stderr, "name: %s (node %s)\n", core_name, core_node_name());
     { char eng[24];                                 /* the settings page's "Home Assistant" engine: as -w remote */
-      if (core_local_wake && !settings_peek("wake_engine", eng, sizeof eng) && !strcmp(eng, "homeassistant")) core_local_wake = 0; }
+      if (core_local_wake && !settings_peek("wake_engine", eng, sizeof eng) && !strcmp(eng, "homeassistant")) core_local_wake = 0;
+      /* A model whose firmware has no wake word engine of its own (board.no_wake_engine: kyanite - no libpryon.so, and no
+       * microphones at all): nothing here could hear a word, so Home Assistant's listening starts a run.  Only a choice the
+       * owner actually made stands in the way ("microwakeword" with a model, "plugin:<id>"); anything else listens with Home
+       * Assistant - no line yet (a first start: settings_peek says none, it does not read the table's default), an explicit
+       * "amazon", or one an import from another Echo brought in (core_wake_engine refuses Amazon's engine on such a model,
+       * so the setting cannot be left saying that).  Proved on a unit 2026-12-08: without this the Amp starts with local
+       * wake, no word to open, and nothing answers it ("wake=local", "nothing to listen with here" in boot.log). */
+      if (core_local_wake && board.no_wake_engine &&
+          (settings_peek("wake_engine", eng, sizeof eng) || !strcmp(eng, "amazon"))) {
+          fprintf(stderr, "wake word: this Echo has no wake word engine of its own, Home Assistant's wake word listens\n");
+          core_local_wake = 0;
+      } }
     if (print_mdns) { proto->print_mdns(); return 0; }
     clock_log_start();                              /* before any thread: it forks */
     pi_clock(clock_ha);                             /* the plugin index's serials against the clock Home Assistant set (never
@@ -4863,7 +4894,15 @@ int main(int argc, char **argv)
     if (atomic_load(&oobe)) { led("-s", "setup-mode"); fprintf(stderr, "setup: not set up yet (no Home Assistant), the ring shows the setup spinner until it is\n"); }
     else led("-u", "setup-mode");
 
-    if (cap_open() < 0) { fprintf(stderr, "cannot open capture (is PuffinApp still running?)\n"); return 1; }
+    /* A line-input model's ears are an input that another app can hold (the Amp's own line-in feature before alexa-off.sh
+     * has it, a restarted audioserver): tried again for a minute before the start gives up, where a mixer model gets its
+     * one clear refusal from PuffinApp and waiting would only hide it (linecap.c says what it tried). */
+    int cap_tries = board.record_inputs[0].source ? 30 : 1, cap_opened = cap_open();
+    while (cap_opened < 0 && --cap_tries > 0) {
+        fprintf(stderr, "capture: not ready, trying again in 2 s\n");
+        sleep(2); cap_opened = cap_open();
+    }
+    if (cap_opened < 0) { fprintf(stderr, "cannot open capture (is PuffinApp still running?)\n"); return 1; }
     { char on[8];                                   /* the launcher's socket (main.sh: plugrun), the plugins installed */
       plugin_selftest(ota_port != 0);
       /* community plugins switched on or not (plugin_store.c ps_community; off unless set) before the first scan, as
@@ -4903,19 +4942,24 @@ int main(int argc, char **argv)
          * and, here, its word opened and its answer waited for.  Not the rest: the bracket was around all of it, and
          * with the plugin missing, where Amazon's words stand in (wake_listed), a fault in opening AMAZON's model was
          * held against the plugin and made its start wait (a review, 2026-11-20) */
-        int ok = wake_listed == WAKE_PLUGIN || wake_open_word(0, &wake_words[wake_act[0]]) == 0;
+        /* Nothing to listen with: such a model with no microWakeWord model and no wake word plugin here.  Said (and the
+         * page and Home Assistant's problem sensor tell it, core_wake_problem_held); opening a word that does not exist
+         * would only end this start (the list is empty, so there is nothing to open). */
+        int deaf_here = !n_wake_words && board.no_wake_engine;
+        if (deaf_here) fprintf(stderr, "wake word: nothing to listen with here - use Home Assistant's wake word, or add a microWakeWord model or a wake word plugin\n");
+        int ok = deaf_here || wake_listed == WAKE_PLUGIN || wake_open_word(0, &wake_words[wake_act[0]]) == 0;
         if (wake_listed == WAKE_PLUGIN) {           /* nothing in its place when it does not listen: wake_load says why */
             plugin_core_enter(wake_plug);
             int deaf = !n_wake_words || wake_open_word(0, &wake_words[wake_act[0]]) || plugin_wake_wait(0, 5000);
             plugin_core_leave();
             if (deaf) fprintf(stderr, "wake word: the plugin %s does not listen%s: no wake word until it does\n", wake_plug, n_wake_words ? "" : " (it has no wake word yet)");
         }
-        if (!ok && wake_engine == WAKE_MWW) {       /* settings_load() switches back to it, and wake_load() off for good */
+        if (!deaf_here && !ok && wake_engine == WAKE_MWW) {       /* settings_load() switches back to it, and wake_load() off for good */
             log_marked_f(wake_mark(), "cannot load microWakeWord model %s, Amazon's engine", wake_words[wake_act[0]].manifest);     /* (its path has the owner's id in it) */
             wake_engine = WAKE_AMAZON; wake_words_scan();
             ok = wake_open_word(0, &wake_words[wake_act[0]]) == 0;
         }
-        if (!ok && (wake_act[0] == 0 || (fprintf(stderr, "cannot load wake word model %s, trying Alexa\n", wake_words[wake_act[0]].manifest), wake_act[0] = 0, n_act = 1,
+        if (!deaf_here && !ok && (wake_act[0] == 0 || (fprintf(stderr, "cannot load wake word model %s, trying Alexa\n", wake_words[wake_act[0]].manifest), wake_act[0] = 0, n_act = 1,
                                          wake_open_word(0, &wake_words[0]) < 0))) {
             fprintf(stderr, "cannot load wake word model %s\n", wake_words[wake_act[0]].manifest); return 1;
         }

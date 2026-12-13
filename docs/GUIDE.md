@@ -1098,6 +1098,12 @@ Echo announces itself again after 100 s without Home Assistant, then less and le
 - Bluetooth announcements and their language, the online updates channel, debug access (adb over Wi-Fi), SoC
   temperature and CPU usage.
 - "Music Assistant without pairing": off by default, so only Sendspin servers paired with the token may play.
+- "Stream Line In to Music Assistant" (models with a line-level input, like the Echo Link Amp): off by default; what plays
+  into the jack goes out to Music Assistant as a source of its own, raw at 48 kHz stereo and stamped with when it was heard,
+  so a turntable on this Echo can play in the other rooms. The Echo also reports whether anything is on the line, which is
+  what lets a server start the record when the amplifier is switched on and stop it when it is off; a quiet passage between
+  two tracks keeps playing, muting the Echo stops the stream, and an Echo that was never paired has to be approved for its
+  input on purpose. Music Assistant 2.11 or newer is needed on the server side.
 
 ### The encryption key
 

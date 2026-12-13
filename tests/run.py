@@ -54,6 +54,7 @@ TESTS = [
     ("wakealign", [PY, "tests/fake_ha_wakealign.py"]),
     ("sendspin", [PY, "tests/fake_ma_sendspin.py"]),
     ("sendspin-9", [PY, "tests/fake_ma_sendspin.py", "--legacy"]),
+    ("line-source", [PY, "tests/fake_ma_source.py"]),         # an Echo streaming its Line In out, to a strict server
     ("wifi", [PY, "tests/fake_web_wifi.py"]),
     ("time", [PY, "tests/fake_web_time.py"]),
     ("wifi-join", [PY, "tests/fake_wifi_join.py"]),

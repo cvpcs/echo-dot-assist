@@ -538,7 +538,12 @@ adbd_get() {
 unlock_elsewhere() {
     fail "On Windows this needs an Echo that is unlocked already, on adb over USB."
     info "Unlocked? Plug it in (Fire OS or TWRP, as \"adb devices\" lists it), then try again."
-    info "Not yet: unlock it by hand, as its XDA thread says ($XDA), then go on here.${WIN_UNLOCK:+ $WIN_UNLOCK}"
+    # a model with no thread established names none (kyanite): its README says where that question stands
+    if [ -n "$XDA" ]; then
+        info "Not yet: unlock it by hand, as its XDA thread says ($XDA), then go on here.${WIN_UNLOCK:+ $WIN_UNLOCK}"
+    else
+        info "Not yet: no unlock route is established for this model; $DDIR/README.md says where that stands."
+    fi
 }
 
 # twrp_check: TWRP 3.7 or newer, before the firmware step wipes anything.  Every unlock here puts 3.7.0_9-0 on the
@@ -672,14 +677,38 @@ wait_adb() {
 # on, the thread first, then the model's LINEs.  Returns 0 with the Echo on adb.  Which firmware versions still unlock
 # is not tracked here (the threads know, as far as anyone does): the person is told only that older is likelier.
 unlock_thread() {
-    local tool=$1 until=$2; shift 2
-    todo "Unlock the Echo by hand: $tool, as its XDA thread says" \
-        "$B$XDA$N" \
+    local tool=$1 until=$2 head where how=() lead=() ask=(); shift 2
+    # a model whose thread is not published yet names no link (kyanite, 2026-12-11: R0rt1z2 has not written it).  Said in
+    # plain words rather than as an empty line - and every sentence that points at "the thread" is worded here, so none of
+    # them sends anyone to look for a post that is not written.  What does not change is the rule: no setup here runs an
+    # unlock or retells its steps, published thread or none.  (tell prints one line per argument, so these are lists.)
+    if [ -n "$XDA" ]; then
+        head="Unlock the Echo by hand: $tool, as its XDA thread says"
+        where="$B$XDA$N"
+        how=("Open the thread in your browser and follow it from its first post, in a terminal window of its own.")
+        lead=("Which Echos it is for, which files to download, how to get the Echo ready and every command: all of it"
+              "is there, and kept up to date. This setup does not run $tool and does not repeat its steps: R0rt1z2"
+              "asks (since kamakiri-donut v1.1.0) that his unlocks are only ever run by hand, as his threads say.")
+        ask=("Stuck, or the Echo does something the thread does not say? Ask in the thread, with what the Echo did,"
+             "in your own words, and the tool's output or log as it is.")
+    else
+        head="Unlock the Echo by hand: $tool"
+        where="${DIM}R0rt1z2 writes these threads. This model's is not published yet, so there is no link to open here,$N ${DIM}and nothing of an unlock runs from this setup either.  $DDIR/README.md says what this port waits for.$N"
+        how=("${B}There is nothing to read yet,$N and this step has none of the unlock to show instead of it."
+             "It still waits for the Echo to come back on adb: one brought to recovery by other means passes here,"
+             "and one rooted already should have been said so at the start - quit and run the setup again saying that.")
+        lead=("R0rt1z2's rule holds here with no thread yet: his unlocks are only ever run by hand, never by a script."
+              "So nothing runs $tool from this terminal, and there are no steps of his to repeat from it - which is also"
+              "why an unpublished unlock cannot be fetched either: what it needs comes from the one who writes it.")
+        ask=("Stuck with an Echo that does not come back on adb? $DDIR/README.md is all this port has to point at today."
+             "R0rt1z2's threads for the other models are where his tools get their answers; ask there, once this model's"
+             "exists - what the Echo did in your own words, and the tool's output or log exactly as it came.")
+    fi
+    todo "$head" \
+        "$where" \
         "" \
-        "Open the thread in your browser and follow it from its first post, in a terminal window of its own." \
-        "Which Echos it is for, which files to download, how to get the Echo ready and every command: all of it" \
-        "is there, and kept up to date. This setup does not run $tool and does not repeat its steps: R0rt1z2" \
-        "asks (since kamakiri-donut v1.1.0) that his unlocks are only ever run by hand, as his threads say." \
+        "${how[@]}" \
+        "${lead[@]}" \
         "" \
         "The older the Echo's firmware, the likelier the unlock works: updates close the holes it uses. Which" \
         "versions still unlock is not tracked here, and an unlock that does not take can leave the Echo unusable." \
@@ -687,15 +716,14 @@ unlock_thread() {
         "${B}Stop once $until$N: this setup does the rest." \
         "Then come back to this window and press Enter: it checks the Echo and goes on from there." \
         "" \
-        "Stuck, or the Echo does something the thread does not say? Ask in the thread, with what the Echo did," \
-        "in your own words, and the tool's output or log as it is."
+        "${ask[@]}"
     pick_serial
     waitfor "Looking for the Echo on adb|The Echo is on adb" 'adb_is recovery || adb_is device' \
         "Nothing on adb yet. Is TWRP running, with the USB cable to this PC in? Still looking for 2 minutes." 60 180 &&
         return 0
     tell "The Echo is not on adb: the unlock is not finished" \
         "Once $until, it is on adb (the USB cable to this PC plugged in)." \
-        "Go on in the thread, and ask there if it does not say what to do. Then press Enter here to look again." \
+        "Go on from where you are, and ask wherever that unlock is discussed if it does not say what to do. Then press Enter here to look again." \
         "$@"
     return 1
 }

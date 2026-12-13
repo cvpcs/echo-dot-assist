@@ -17,6 +17,7 @@
 #include "resample.h"
 #include "audio.h"
 #include "core.h"
+#include "linecap.h"
 #include "afe_parcel.h"
 #include "board.h"
 #include "btout.h"
@@ -192,29 +193,34 @@ static void nat_close(void)
     nrec = NULL;
 }
 
-static int nat_open(void)
+/* An AudioRecord on parameters no OpenSL ES preset can name: HOTWORD is one (below), a line-level input of a model with
+ * no microphone is the other (line_rec_open, for linecap.h).  `frames` of the source at rate Hz and Android's channel
+ * mask.  0 open; -2 refused for good (PERMISSION_DENIED or BAD_VALUE: this process may not have that source, or its HAL
+ * does not know that rate and mask); anything else (NO_INIT, DEAD_OBJECT: audioserver busy or restarting) is worth trying
+ * again later. */
+static int nat_open_on(int source, unsigned rate, unsigned mask, size_t frames)
 {
-    if (!nat_load()) return -1;
+    if (!nat_load()) return -2;                 /* no libmedia of this shape: nothing to try a second time */
     void *o = calloc(1, NAT_OBJ), *pkg = calloc(1, 16);
     if (!o || !pkg) { free(o); free(pkg); return -1; }
     nat.s16(pkg, "android");                    /* hassmic runs as system (device.conf): the package "android" */
     nat.ctor(o, pkg);
     nat.s16_free(pkg); free(pkg);
     nat.inc(o, &nrec);
-    /* HOTWORD, 16 kHz, PCM 16 (1), AUDIO_CHANNEL_IN_MONO (0x10), 640 ms of frames as the OpenSL queue holds, no
-     * callback, TRANSFER_SYNC (3), no flags, the caller's uid and pid */
-    int st = nat.set(o, 1999, CAP_RATE, 1, 0x10, CAP_NBUF * CAP_BLOCK, NULL, NULL, 0, 0, 0, 3, 0, -1, -1, NULL);
+    /* PCM 16 (1), no callback (reads never wait), TRANSFER_SYNC (3), no flags, the caller's uid and pid */
+    int st = nat.set(o, source, rate, 1, mask, frames, NULL, NULL, 0, 0, 0, 3, 0, -1, -1, NULL);
     if (st == 0) st = nat.start(o, 0, 0);
     if (!st) { nat_t0 = now_ms(); nat_got = 0; }
     if (st) {
-        /* PERMISSION_DENIED (-1) or BAD_VALUE (-22): the source is not this process's, for good; anything else (NO_INIT,
-         * DEAD_OBJECT: audioserver busy or restarting) is tried again later */
-        fprintf(stderr, "audio: HOTWORD capture refused (%d)\n", st); nrec = o; nat_close();
+        fprintf(stderr, "audio: recording source %d refused (%d)\n", source, st); nrec = o; nat_close();
         return st == -1 || st == -22 ? -2 : -1;
     }
     nrec = o;
     return 0;
 }
+
+static int nat_open(void) { return nat_open_on(1999 /* AUDIO_SOURCE_HOTWORD */, CAP_RATE, 0x10 /* MONO */,
+                                               CAP_NBUF * CAP_BLOCK); }
 
 /* one block of CAP_BLOCK, polled (never a waiting read); 0 after 1.5 s without it */
 static int nat_read(const void **data)
@@ -247,6 +253,32 @@ static int nat_read(const void **data)
 static void cm_feed(const short *b, int n);
 static void mode_watch_start(void);           /* a run that ended inside a call left Android's call mode on */
 
+/* --- Line In: the assistant's ears on a model with no microphone (linecap.h, devices/kyanite) ---------------------
+   The recorder above with numbers no OpenSL ES preset can carry - Fire OS's "linein" source, stereo at the rate its HAL
+   takes (docs/re-kyanite.md) - and none of Amazon's front end in the path.  What to try is the board's; linecap.c keeps
+   that list, the mix-down and what was refused.  One native AudioRecord at a time: a board that names inputs to record
+   never asks for the microphone presets, so the two never want it at once (ears_are_line). */
+static atomic_int line_in = -1;               /* -1 not looked at yet, 0 the microphones, 1 Line In */
+
+static int ears_are_line(void)
+{
+    int v = atomic_load(&line_in);
+    if (v < 0) atomic_store(&line_in, v = board.record_inputs[0].source ? 1 : 0);   /* a plain array: its first entry decides */
+    return v;
+}
+
+int line_rec_open(int source, unsigned rate, unsigned mask, unsigned frames)
+{ return nat_open_on(source, rate, mask, frames); }
+
+long line_rec_read(void *dst, size_t bytes)
+{
+    if (!nrec) return -1;
+    long n = nat.read(nrec, dst, bytes, 0);
+    return n == -EWOULDBLOCK ? 0 : n;         /* nothing ready yet is not the recorder failing */
+}
+
+void line_rec_close(void) { nat_close(); }
+
 static void cap_cb(SLAndroidSimpleBufferQueueItf q, void *ctx)
 {
     (void)q; (void)ctx;
@@ -261,6 +293,13 @@ int cap_open(void)
     if (!engine_ok()) return -1;
     mode_watch_start();
     tx_init();
+    if (ears_are_line()) {                        /* no microphone here: what the Line In jack carries is the assistant's
+                                                   * audio, and no call pipeline exists to switch this one for */
+        unsigned rate = 0, chs = 0;
+        if (linecap_open(board.record_inputs, &rate, &chs)) return -1;   /* said why; cap_read asks again in a second */
+        atomic_store(&cap_now, SRC_ASR);
+        return 0;
+    }
     int want = atomic_load(&cap_want);
     if (want == SRC_ASR && !a9 && want_hot()) {
         int r = nat_open();
@@ -348,6 +387,12 @@ int cap_open(void)
 int cap_read(const void **data)
 {
     static int empty;
+    if (ears_are_line()) {
+        /* never negative to this thread: main.c takes that as the end of the audio and quits, while a line input that is
+         * refused or gone is something to keep trying for */
+        if (!linecap_source() && cap_open() < 0) { sleep(1); return 0; }
+        return linecap_read(data);
+    }
     if ((rec_obj || nrec) && !cap_fits()) cap_close();    /* a call's source, or back */
     int w0 = atomic_load(&cap_want);                      /* (beside_giveup may ask for the call's source in cap_open) */
     if (!rec_obj && !nrec && cap_open() < 0) {
@@ -403,6 +448,7 @@ int cap_read(const void **data)
 
 void cap_close(void)
 {
+    if (ears_are_line()) linecap_close();         /* forgets what it opened; its recorder is the one nat_close ends */
     if (nrec) { nat_close(); atomic_store(&cap_now, -1); }
     if (!rec_obj) return;
     (*rec)->SetRecordState(rec, SL_RECORDSTATE_STOPPED);

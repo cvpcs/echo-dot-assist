@@ -15,6 +15,9 @@
  *               art as a 400 px JPEG (the server scales it), for the screen.  1.0: the channel in client/state, an image
  *               in parts after its announce, shown at its time (on_artwork); 9.1.1: the channel in client/hello, an image
  *               one message, beyond one Noise message in the library's fragments (types 2/3), put back together here
+ *   roles       source@v1, where the model has a line-level jack (board.line_source): what is plugged into it goes out as
+ *               a stream Music Assistant can play anywhere - a turntable on an Echo Link Amp, heard in every room.  Only a
+ *               spec 1.0 server is offered it; its start/stop commands drive the stream (linesrc.h, docs below)
  *   trust       unpaired access under the published Sentinel PSK (the operator approves the device in Music Assistant),
  *               or paired: the operator pastes our pairing token, we hand over a fresh long-term PSK ("pairing_psk" flow),
  *               the server re-handshakes in band to it.  PIN pairing (CPace) is not implemented and is refused.
@@ -49,6 +52,7 @@
 #include "core.h"
 #include "duck.h"
 #include "hash.h"
+#include "linesrc.h"
 #include "settings.h"
 #include "netio.h"
 #include "noise.h"
@@ -168,6 +172,17 @@ static long long tf_client_time(long long server_us)
     return t;
 }
 
+/* the same filter turned round: what the server's clock read when ours read `client_us`.  A source has to stamp the audio
+ * it captured with the server's time (that is what a listener schedules on), and capture is always a little in the past */
+static long long tf_server_time(long long client_us)
+{
+    pthread_mutex_lock(&tf_lock);
+    double d = tf.use_drift ? tf.drift : 0;
+    long long t = llround((double)client_us * (1 + d) + tf.offset - d * (double)tf.last);
+    pthread_mutex_unlock(&tf_lock);
+    return t;
+}
+
 /* ---------------------------------------------------------------- chunk queue + scheduler */
 
 struct chunk { struct chunk *next; long long ts; size_t len; uint8_t pcm[]; };
@@ -178,6 +193,10 @@ static atomic_int stream_on, player_muted, snap_next;
 static int music_src = -1;              /* our number in the core's table of music sources (sendspin_start) */
 static void stream_set(int on) { atomic_store(&stream_on, on); core_music(music_src, on); }
 static atomic_int static_delay_ms;
+/* Line In out, as a source (the section below owns all of it).  These two are declared up here because every client/state
+ * carries the signal once that role is active - and a state message is sent from further up this file than the role is. */
+static atomic_int line_ok;
+static atomic_int line_seen = -1;                       /* signal by level: -1 not measured yet, 0 absent, 1 present */
 
 static void q_flush(void)
 {
@@ -537,6 +556,11 @@ struct session {
      * until meta_at; meta_lock: these and the m_ fields above (the session's thread and the time thread) */
     pthread_mutex_t meta_lock; char *meta_due; long long meta_at;
     int meta_role, art_role;                         /* metadata@v1, artwork@v1 active: their state goes with them */
+    /* source@v1 (Line In out): what the server has active and what it asked for.  The stream itself belongs to this file's
+       source thread, which owns its format and its half-open states; these three only say whether it should run, so they
+       are read across threads.  spec 1.0 only: aiosendspin 9.1.1 has no source role to speak. */
+    atomic_int source_role, source_start, source_open;
+    int src_pcm;                                     /* its hello accepts pcm from a source (all we can send) */
 };
 
 /* At most one admitted connection; the others are provisional until their first server/activate decides. */
@@ -687,13 +711,16 @@ static void set_quiet(struct session *s, int on) { pthread_mutex_lock(&s->send_l
 static void send_state_vol(struct session *s, int vol)
 {
     int available = !s->spec || tf_synced(NULL);
-    /* 1.0: the cover's channel in every client/state (the same one again changes nothing); 9.1.1: in client/hello */
+    /* 1.0: the cover's channel in every client/state (the same one again changes nothing); 9.1.1: in client/hello.  The
+     * source object goes along whenever that role is active, since a strict server reads a state without it as a client
+     * that has a source role but never says what its input is doing. */
     s->state_owed = 1 == send_json(s, "{\"type\":\"client/state\",\"payload\":{\"available\":%s,\"player\":{\"volume\":%d,\"muted\":%s,\"%s\":%d,"
-                 "\"required_lead_time_ms\":%d,\"min_buffer_ms\":%d,\"supported_commands\":[%s]}%s}}",
+                 "\"required_lead_time_ms\":%d,\"min_buffer_ms\":%d,\"supported_commands\":[%s]}%s%s}}",
               available ? "true" : "false", vol, atomic_load(&player_muted) ? "true" : "false",
               s->spec ? "output_delay_ms" : "static_delay_ms", atomic_load(&static_delay_ms), LEAD_MS, LEAD_MS,
               s->spec ? "\"volume\",\"mute\",\"set_output_delay\"" : "\"set_static_delay\"",
-              s->spec && screen_present() ? ",\"artwork\":{\"channels\":[{\"source\":\"album\",\"format\":\"jpeg\",\"width\":400,\"height\":400}]}" : "");
+              s->spec && screen_present() ? ",\"artwork\":{\"channels\":[{\"source\":\"album\",\"format\":\"jpeg\",\"width\":400,\"height\":400}]}" : "",
+              atomic_load(&s->source_role) ? (atomic_load(&line_seen) > 0 ? ",\"source\":{\"signal\":\"present\"}" : ",\"source\":{\"signal\":\"absent\"}") : "");
     s->state_sent = 1; s->available_sent = available;
 }
 
@@ -708,6 +735,224 @@ static void goodbye(struct session *s, const char *reason)
     send_json(s, "{\"type\":\"client/goodbye\",\"payload\":{\"reason\":\"%s\"}}", reason);
     s->closing = 1; shutdown(s->ws.fd, SHUT_RDWR);
 }
+
+/* ---------------------------------------------------------------- Line In out (source@v1, linesrc.h)
+ *
+ * What is plugged into a line-level jack can go out over the very connection Music Assistant plays music with, so any
+ * other speaker can hear it: a turntable on an Echo Link Amp, in every room, at the same time.  The role is small - we
+ * list source@v1 in our hello, the server asks for the stream when it wants it and stops asking when it does not, and all
+ * we ever send is one line about the format plus the audio - but two of its parts matter a lot to how it feels:
+ *
+ *   signal    with the line_sense feature we report whether there is anything on the jack at all (by its level), which
+ *             is what makes Music Assistant start a queue when the needle drops and end it again a minute after the
+ *             record runs out.  It is a few bytes of state, not audio: nothing has left the Echo when it says "present".
+ *   stamps    chunks carry the server's time of the moment their first sample was captured (tf_server_time above, the
+ *             filter every player already uses turned round).  Without that the listener cannot line this Echo's clock
+ *             up with the others playing in the house, and the rooms drift apart.
+ *
+ * One stream at a time, on whichever connection holds the role; only a spec 1.0 server is offered one (aiosendspin 9.1.1
+ * has nothing to speak it with, docs/sendspin-digest.md D22).  Music Assistant's side - providers/sendspin/sources.py -
+ * needs 2.11 or newer: before that, a client offering this role simply never gets it activated. */
+
+#define SRC_CHUNK_MS 25                                         /* what Music Assistant's own bridge asks for; the server takes up to 150 ms */
+#define SRC_DATA_MAX (48000 / 1000 * SRC_CHUNK_MS * 2 * (int)sizeof(int16_t))   /* a chunk of stereo at the rate this jack gives */
+
+/* line_ok (the owner's switch) and line_seen (what the jack sounds like) are declared above, where the state messages
+ * that carry them are sent from. */
+/* Line sense by level, with hysteresis: a preamp hovering at one threshold would otherwise flap the server's autostart
+ * (which debounces 2 s of present and holds 60 s of absent of its own).  A first cut for the Amp's ADC - a silent stage
+ * sits far below -70 dBFS and a record peaks near -3, so it never rides the edge; HASSMIC_LINE_SENSE moves both for a
+ * test or an unusually quiet line, "<present dB>:<absent dB>". */
+static double sense_present = -45.0, sense_absent = -55.0;
+
+/* The connection we stream to, and report signal over: handed out under this lock and held across every use, so a
+ * session's teardown (src_lost below) cannot free it while a chunk is going out. */
+static pthread_mutex_t src_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct session *src_sess;
+
+/* the jack is only worth streaming at all while someone asked for it and there is an input to stream */
+static int line_streaming_ok(void) { return atomic_load(&line_ok) && linesrc_present(); }
+
+/* a chunk of uplink audio: type 12 (a source's audio chunk), its big-endian int64 stamp, then the pcm.  Uplink keeps the
+ * nine-byte header (`>Bq`) that aiosendspin packs and reads back in either dialect - unlike its downlink to us, which in
+ * spec 1.0 carries a send-ahead word as well (on_message above expects 13 bytes there). */
+static int send_chunk(struct session *s, long long ts, const void *pcm, size_t len)
+{
+    uint8_t buf[9 + SRC_DATA_MAX], enc[sizeof buf + NOISE_TAG];
+    if (len > sizeof buf - 9) return -1;                        /* never: the reader is sized to this */
+    buf[0] = 12;
+    for (int i = 0; i < 8; i++) buf[1 + i] = (uint8_t)((unsigned long long)ts >> (8 * (7 - i)));
+    memcpy(buf + 9, pcm, len);
+    pthread_mutex_lock(&s->send_lock);                          /* nonce order must equal wire order */
+    if (s->quiet) { pthread_mutex_unlock(&s->send_lock); return 1; }   /* a re-handshake: this would be stale before it could go */
+    size_t cl = noise_encrypt(&s->tx, buf, len + 9, enc);
+    int rc = ws_send(&s->ws, WS_BINARY, enc, cl);
+    pthread_mutex_unlock(&s->send_lock);
+    return rc;
+}
+
+/* whether there is something on the jack: what a connection that holds the source role is told as soon as it has it and
+ * whenever it changes.  Music Assistant keys its line-in autostart / autostop off this.
+ *
+ * The server holds a freshly activated role until a client/state carries its object, so this says something even before
+ * the level was ever measured - "absent", which is the honest reading of a jack we cannot hear yet - and only the source
+ * object: a player section is not this message's business, and the volume belongs to the caller that holds core_lock. */
+static void tell_signal(struct session *s)
+{
+    if (!s || !atomic_load(&s->source_role)) return;
+    send_json(s, "{\"type\":\"client/state\",\"payload\":{\"available\":%s,\"source\":{\"signal\":\"%s\"}}}",
+              tf_synced(NULL) ? "true" : "false", atomic_load(&line_seen) > 0 ? "present" : "absent");
+}
+
+/* the format of what we stream, announced before its first byte; the server builds its decoder from this line alone.
+ * Raw pcm at exactly the rate and channel count the recorder gave: a line-level input needs no encoder, and nothing on
+ * the Amp's path would better it (source 2998 bypasses Amazon's AGC and resampler altogether). */
+static int send_stream_start(struct session *s, int rate, int chs)
+{
+    return send_json(s, "{\"type\":\"client-stream/start\",\"payload\":{\"source\":{\"codec\":\"pcm\","
+                 "\"channels\":%d,\"sample_rate\":%d,\"bit_depth\":16}}}", chs, rate);
+}
+
+static void send_stream_end(struct session *s) { send_json(s, "{\"type\":\"client-stream/end\",\"payload\":{}}"); }
+
+/* a connection going away cannot be the one we stream to any more (its role died with it).  Called once its last message
+ * has been read, so nothing else sends on it; this only waits for a chunk already in flight. */
+static void src_lost(struct session *s)
+{
+    pthread_mutex_lock(&src_lock);
+    if (src_sess == s) src_sess = NULL;
+    pthread_mutex_unlock(&src_lock);
+}
+
+/* The line's own thread: the only reader of the tap, so it both hears what is on the jack (the signal a server autostarts
+ * on) and, while a server wants audio, turns it into chunks.  Started at hassmic's start where the model has such a jack;
+ * it runs through a muted Echo, an offline server and a silent record, and waits for nothing of anyone else's. */
+static void *source_thread(void *arg)
+{
+    (void)arg;
+    int16_t pcm[SRC_DATA_MAX / sizeof(int16_t)];
+    long long crossed_at = 0, unread_said = 0, late_said = 0;   /* when the level last moved past a threshold */
+    int cand = -1, open_rate = 0, open_chs = 0;        /* what a report would say, and what stream is announced */
+    size_t held = 0;                                   /* frames staged for the next chunk, of buf_rate/buf_chs */
+    int buf_rate = 0, buf_chs = 0;
+    struct session *open_s = NULL;
+
+    while (1) {
+        int rate = linesrc_rate(), chs = linesrc_channels();
+        if (!rate || !chs || !line_streaming_ok()) {
+            /* Nothing to read, or no leave-it-out permission.  A stream we had announced is only closed here when the
+             * switch itself went off: an input that goes away between reopens comes back with the same shape a moment
+             * later, and telling the server about an end of stream that was never one would end someone's record. */
+            pthread_mutex_lock(&src_lock);
+            if (open_s && !line_streaming_ok()) {
+                if (src_sess == open_s) { send_stream_end(open_s); atomic_store(&open_s->source_open, 0); atomic_store(&open_s->source_start, 0); }
+                fprintf(stderr, "sendspin: Line In stream ended (switched off)\n");
+                open_s = NULL; open_rate = open_chs = 0;
+            }
+            pthread_mutex_unlock(&src_lock);
+            usleep(200000);                             /* asked again in a moment: the input may well come back */
+            continue;
+        }
+
+        size_t want = (size_t)rate * SRC_CHUNK_MS / 1000;
+        size_t fits = SRC_DATA_MAX / (chs * sizeof(int16_t));
+        if (!fits) fits = 1;
+        if (want > fits) want = fits;                   /* a wider input sends shorter chunks, never a bigger message */
+        if (rate != buf_rate || chs != buf_chs) {       /* the recorder came back in another shape: start over */
+            held = 0; buf_rate = rate; buf_chs = chs;
+        }
+
+        size_t room = want - held;                        /* chunks go out whole: never a trickle of whatever a poll caught */
+        size_t dropped = 0;
+        size_t got = linesrc_read(pcm + held * (size_t)chs, room, &dropped);
+        long long now = raw_us();
+
+        /* What the jack sounds like: the level of what came, or silence when nothing came and none is waiting behind it.
+         * A recorder that stopped feeding is a line that went quiet, and saying so is what ends someone's record instead
+         * of leaving their queue running on a dead input; a block simply not here yet (something queued) is neither. */
+        double db = -120.0;
+        if (got) {
+            int64_t acc = 0;
+            const int16_t *p = pcm + held * (size_t)chs;
+            for (size_t i = 0, n = got * (size_t)chs; i < n; i++) acc += (int32_t)p[i] * p[i];
+            double rms = sqrt((double)acc / (double)(got * (size_t)chs));
+            db = rms > 1.0 ? 20.0 * log10(rms / 32768.0) : -120.0;
+        } else if (linesrc_waiting()) { usleep(5000); continue; }   /* between blocks of the same recording */
+        held += got;
+        int quiet = !got;                                 /* as much of this recording as there is goes out now */
+        int cand_now = cand;
+        if (db >= sense_present) cand_now = 1;
+        else if (db <= sense_absent) cand_now = 0;          /* between the thresholds: keep believing what we believed */
+        if (cand_now != cand) { cand = cand_now; crossed_at = now; }
+        /* and it is only reported once it has held its ground.  A needle dropping is worth telling quickly; a line falling
+         * quiet waits longer - the gap between two tracks or a soft passage is not the end of a record, and Music
+         * Assistant keeps a source playing for a minute after "absent" anyway, so being early with "present" costs little
+         * while being early with "absent" would stop someone's music. */
+        int rep = atomic_load(&line_seen);
+        long long hold = cand == 1 ? 200000 : 2000000;
+        if (cand >= 0 && cand != rep && (rep < 0 || now - crossed_at >= hold)) {
+            atomic_store(&line_seen, cand);
+            pthread_mutex_lock(&src_lock); tell_signal(src_sess); pthread_mutex_unlock(&src_lock);
+        }
+
+        if (dropped && now - unread_said > 60000000) {
+            unread_said = now;
+            fprintf(stderr, "sendspin: Line In: %.1f ms went unread (%zu frames%s)\n",
+                    (double)dropped * 1000 / rate, dropped, cand ? "" : ", nothing on it");
+        }
+
+        /* Does anyone want this audio right now?  A server asks with a source command and takes it back with one; and a
+         * muted Echo sends nothing of its input out, whatever was asked - the same rule the microphones follow. */
+        pthread_mutex_lock(&src_lock);
+        struct session *s = src_sess;
+        int on = s && atomic_load(&s->source_role) && atomic_load(&s->source_start) && tf_synced(NULL) && !core_muted();
+        if (open_s && open_s != s) {
+            open_s = NULL; open_rate = open_chs = 0;    /* that connection ended, its stream with it: no one left to tell */
+        } else if (open_s && (!on || open_rate != rate || open_chs != chs)) {
+            int changed = open_rate != rate || open_chs != chs;
+            send_stream_end(open_s);
+            atomic_store(&open_s->source_open, 0);
+            if (changed) atomic_store(&s->source_start, 0);     /* a different format needs a fresh ask: it is not the same stream */
+            fprintf(stderr, "sendspin: Line In stream ended (%s)\n",
+                    changed ? "the input changed shape" : !on ? "the server stopped asking, or this Echo was muted" : "switched off");
+            open_s = NULL; open_rate = open_chs = 0;
+        }
+        if (!on || !s) {                                /* nobody wants this audio: what was staged goes with that */
+            pthread_mutex_unlock(&src_lock); held = 0; usleep(quiet ? 20000 : 4000); continue;
+        }
+        if (!open_s) {                                  /* asked: the format first, its audio from the next read on */
+            held = 0;                                   /* what was captured before the ask is not part of this stream */
+            if (send_stream_start(s, rate, chs) == 0) {
+                open_s = s; open_rate = rate; open_chs = chs;
+                atomic_store(&s->source_open, 1);
+                fprintf(stderr, "sendspin: Line In out: %d Hz, %d channel%s, pcm\n", rate, chs, chs > 1 ? "s" : "");
+            } else usleep(200000);                      /* a quiet period or a link that will not take it: shortly again */
+            pthread_mutex_unlock(&src_lock);
+            continue;
+        }
+        /* A line with nothing on it keeps an announced stream announced - the gap between two tracks is the same record -
+         * but sends no chunk, and asks again in a moment rather than spinning on an input that gives nothing. */
+        if (!held) { pthread_mutex_unlock(&src_lock); usleep(20000); continue; }
+        if (held < want && !quiet) { pthread_mutex_unlock(&src_lock); usleep(4000); continue; }   /* not a chunk of it yet */
+        /* The stamp of a chunk's first sample: what is still queued in the tap plus what we hold was captured that long
+         * ago by our own clock, and the listener schedules on the server's.  A source cannot send audio ahead of when it
+         * heard it - uplink has no send-ahead word in either dialect - so being current matters here as it never does to
+         * a player: Music Assistant drops capture older than half a second rather than play it late. */
+        long long ago_us = (long long)(linesrc_waiting() + held) * 1000000 / rate;
+        if (ago_us > 500000 && now - late_said > 5000000) {   /* capture this old is audio a server would drop unread */
+            late_said = now;
+            fprintf(stderr, "sendspin: Line In %zu frames queued, %zu held: %.1f ms of it by the time it goes out\n",
+                    linesrc_waiting(), held, (double)ago_us / 1000);
+        }
+        if (send_chunk(s, tf_server_time(now - ago_us), pcm, held * chs * sizeof(int16_t)) < 0) {
+            open_s = NULL; open_rate = open_chs = 0;    /* the link is down: its own thread will say so once */
+        }
+        held = 0;
+        pthread_mutex_unlock(&src_lock);
+    }
+    return NULL;
+}
+
 
 static void meta_tick(struct session *s);
 
@@ -967,17 +1212,27 @@ static void on_json(struct session *s, char *j, long long t_recv)
         /* 1.0: the player's commands go to client/state, the pairing methods are an object keyed by method.  The
          * 9.1.1 shapes are what that library requires, and what marks a client as its dialect for 10.x.  Forced: 9.1.1
          * asks for it again after a re-handshake, before its server/activate (1.0 does not ask).  A model with a screen
-         * also takes the track's metadata and its cover (screen.h). */
+         * also takes the track's metadata and its cover (screen.h).  And where this Echo has a line-level jack that its
+         * owner allows out, it offers the source role - to a spec 1.0 server that says it takes pcm from a source: 9.1.1
+         * has no such role, and a server that wants flac only we cannot serve. */
         int scr = screen_present();
+        s->src_pcm = 0;
+        if (js_section(j, "source@v1_support", sec, sizeof sec)) s->src_pcm = strstr(sec, "\"pcm\"") != NULL;
+        int src = s->spec && line_streaming_ok() && s->src_pcm;
+        char roles[96];
+        snprintf(roles, sizeof roles, "\"player@v1\",\"controller@v1\"%s%s",
+                 scr ? ",\"metadata@v1\",\"artwork@v1\"" : "", src ? ",\"source@v1\"" : "");
         send_json_forced(s, NULL, "{\"type\":\"client/hello\",\"payload\":{\"name\":\"%s\",\"device_info\":{\"product_name\":\"%s\","
-                     "\"manufacturer\":\"Amazon\",\"software_version\":\"" VERSION "\"},\"supported_roles\":[\"player@v1\",\"controller@v1\"%s],"
-                     "\"player@v1_support\":{\"supported_formats\":[%s],\"buffer_capacity\":%u%s},%s"
+                     "\"manufacturer\":\"Amazon\",\"software_version\":\"" VERSION "\"},\"supported_roles\":[%s],"
+                     "\"player@v1_support\":{\"supported_formats\":[%s],\"buffer_capacity\":%u%s},%s%s"
                      "\"supported_pair_methods\":%s,\"unpaired_access\":{\"enabled\":%s}}}",
-                  core_name, board.product, scr ? ",\"metadata@v1\",\"artwork@v1\"" : "", formats_json(), BUFFER_CAPACITY,
+                  core_name, board.product, roles, formats_json(), BUFFER_CAPACITY,
                   s->spec ? "" : ",\"supported_commands\":[\"volume\",\"mute\"]",
                   scr && !s->spec ? "\"artwork@v1_support\":{\"channels\":[{\"source\":\"album\",\"format\":\"jpeg\",\"media_width\":400,\"media_height\":400}]}," : "",
+                  src ? "\"source@v1_support\":{\"features\":{\"line_sense\":true}}," : "",
                   s->spec ? "{\"pairing_psk\":{\"locations\":[\"device\"]}}" : "[{\"method\":\"pairing_psk\",\"locations\":[\"device\"]}]",
                   atomic_load(&unpaired_ok) ? "true" : "false");
+        if (src) fprintf(stderr, "sendspin: offering Line In as a source\n");
     } else if (!strcmp(type, "server/activate")) {
         int first = !s->activated, playback = 0, pairing = 0, rekeyed = s->quiet;
         if (rekeyed) set_quiet(s, 0);                   /* its receipt ends a re-handshake's quiet period */
@@ -1016,6 +1271,17 @@ static void on_json(struct session *s, char *j, long long t_recv)
                 if (s->art_role && !art) art_gone(s);
             }
             s->controller_active = ctl; s->meta_role = meta; s->art_role = art;
+            /* source@v1: the connection that holds it is the one the line's thread streams to (one at a time, whoever it
+             * is).  Losing it ends the stream - there, where the audio is - and a fresh one hears what is on the jack at
+             * once, because Music Assistant's autostart for a line-in begins from that report. */
+            int srcr = s->spec && strstr(sec, "source@v1") != NULL;
+            if (!srcr) atomic_store(&s->source_start, 0);
+            atomic_store(&s->source_role, srcr);
+            pthread_mutex_lock(&src_lock);
+            if (srcr) src_sess = s;
+            else if (src_sess == s) src_sess = NULL;
+            pthread_mutex_unlock(&src_lock);
+            if (srcr) tell_signal(s);
         }
         /* and again after each re-handshake: 1.0 keeps the role through pairing, the new key is what changed */
         if (s->player_active && (!had_player || first)) {
@@ -1052,6 +1318,14 @@ static void on_json(struct session *s, char *j, long long t_recv)
     } else if (!s->admitted) {
         /* everything below belongs to the admitted connection */
     } else if (!strcmp(type, "server/command")) {
+        /* A command's source half belongs to the line's thread, which is where that audio is; here we only keep what the
+         * server wants.  It can arrive on a connection whose player role was never given: asking to hear someone's
+         * turntable does not mean playing music on this Echo. */
+        if (atomic_load(&s->source_role) && js_section(j, "source", sec, sizeof sec) && js_str(sec, "command", str, sizeof str)) {
+            if (!strcmp(str, "start")) atomic_store(&s->source_start, 1);
+            else if (!strcmp(str, "stop")) atomic_store(&s->source_start, 0);
+            fprintf(stderr, "sendspin: Line In %s by the server\n", strcmp(str, "start") ? "stopped" : "asked for");
+        }
         if (!s->player_active || !js_section(j, "player", sec, sizeof sec) || !js_str(sec, "command", str, sizeof str)) return;
         if (!strcmp(str, "volume") && js_i64(sec, "volume", &a)) { pthread_mutex_lock(&core_lock); core_set_volume((int)a); pthread_mutex_unlock(&core_lock); }
         else if (!strcmp(str, "mute") && js_i64(sec, "mute", &a)) atomic_store(&player_muted, a != 0);
@@ -1237,6 +1511,7 @@ static void *serve(void *arg)
     if (was) { admitted = NULL; stream_set(0); q_flush(); }
     for (int i = 0; i < 16; i++) if (live[i] == s) live[i] = NULL;
     pthread_mutex_unlock(&adm_lock);
+    src_lost(s);                                        /* no stream of the line may be pointed at it any more */
     if (was) screen_music_gone();
     ws_close(&s->ws); pthread_mutex_destroy(&s->send_lock); pthread_mutex_destroy(&s->art_lock); pthread_mutex_destroy(&s->meta_lock);
     fprintf(stderr, "sendspin: session closed\n");
@@ -1415,6 +1690,27 @@ int sendspin_unpaired(int set)
     return set != 0;
 }
 
+/* setting line_in_source (settings.c keeps it in state/config): whether what sits on the line-level jack may leave this
+ * Echo at all.  Off is not a pause but a different hello: no source role offered, so no server can ask.  A server already
+ * connected read the old hello and does not ask again, so a connection that is playing nothing here is closed and lets the
+ * server dial back and hear the new answer; one that is playing keeps its music and learns of the change at its next
+ * reconnect (the same reasoning as the unpaired switch above). */
+int sendspin_line_source(int set)
+{
+    if (set < 0) return atomic_load(&line_ok);
+    int was = atomic_exchange(&line_ok, set != 0);
+    fprintf(stderr, "sendspin: Line In source %s\n", set ? "on" : "off");
+    if (was == (set != 0)) return set != 0;             /* an import sets every setting; only a change says and closes */
+    atomic_store(&line_seen, -1);                       /* whatever the line sounded like belongs to the old decision */
+    pthread_mutex_lock(&adm_lock);
+    for (int i = 0; i < 16; i++) {
+        struct session *l = live[i];
+        if (l && !l->closing && !l->pairing && !l->player_active) { l->closing = 1; shutdown(l->ws.fd, SHUT_RDWR); }
+    }
+    pthread_mutex_unlock(&adm_lock);
+    return set != 0;
+}
+
 /* the action button's two rounds (core.h): Sendspin's press pauses what plays and resumes what it paused in the
  * first; the second has nothing more for it */
 static int music_button(int resume) { return resume ? 0 : sendspin_button(); }
@@ -1427,5 +1723,16 @@ int sendspin_start(int p)
     music_src = music_register(&source);
     load_identity();
     pthread_create(&t, NULL, player_thread, NULL); pthread_detach(t);
+    /* A model with a line-level jack gets one thread of its own for it from the start: whether there is anything on that
+     * jack is what Music Assistant wants to know before it ever asks for the audio (the signal a line-in autostart on). */
+    if (linesrc_present()) {
+        const char *hs = getenv("HASSMIC_LINE_SENSE");          /* "<present dB>:<absent dB>", for a test or a quiet line */
+        if (hs) {
+            char *sep;
+            double p = strtod(hs, &sep), a = strtod(sep + 1, NULL);
+            if (*sep == ':' && a < p) sense_present = p, sense_absent = a;
+        }
+        pthread_create(&t, NULL, source_thread, NULL); pthread_detach(t);
+    }
     return pthread_create(&t, NULL, listen_thread, NULL) ? -1 : (pthread_detach(t), 0);
 }

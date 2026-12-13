@@ -14,9 +14,10 @@ ones with the way into each; [`README.md`](README.md) here says how to add a mod
 | ❌ | Echo Plus 2nd gen | L9D29R | `lidar` | 2018-10-11 | *no known exploit yet* |
 | ❌ | Echo Show 2nd gen | DW84JL | `bishop` | 2018-10-11 | *no known exploit yet* |
 | ✅ | Echo Input | C1125P | [`cupcake`](cupcake/README.md) | 2018-12-13 | added in [`8a993e8`](https://github.com/Gamer92000/echo-dot-assist/commit/8a993e8) |
+| 🚧 | Echo Link Amp | AEOKY | [`kyanite`](kyanite/README.md) | announced 2018-09-20, release date to pin | written from a rooted unit on NS6564 and its unpacked firmware ([docs/re-kyanite.md](../docs/re-kyanite.md)): cupcake's shape on an MT8167 (same HAL family, its own builds of every library), but no microphones and no `libpryon.so` - the assistant hears the **Line In jack** (`src/hassmic/linecap.c`: Fire OS's source 2998 at 48 kHz stereo, mixed down to 16 kHz mono) and Home Assistant's wake word listens by default; builds for ARM and with `STUBS=1` (CI); installed on one unit and heard end to end over Home Assistant (2026-12-08): line audio as the request, an announcement played back, its front volume knob read by hassmic (`board.rotary`), and that same jack streamed out to Music Assistant as a `source@v1`; which output socket answers for which control is still to be mapped by ear (`scripts/out-map.sh`); [`setup.sh`](kyanite/setup.sh) is cupcake's path (unlock into TWRP, Amazon's package into both slots, donut's boot-root) - only R0rt1z2's thread for this model is not posted yet, so its `XDA` line waits empty; nothing here is released or verified beyond that one install, which is why this row is not ✅ |
 | ✅ | Echo Show 5 1st gen | H23K37 | [`checkers`](checkers/README.md) | 2019-06-26 | added in [`7745dca`](https://github.com/Gamer92000/echo-dot-assist/commit/7745dca) |
-| ❌ | Echo Dot 3rd gen refresh | C78MP8 | `crumpet` | 2019-10-16 | *no known exploit yet* |
-| ❌ | Echo Dot 3rd gen with clock | 36EBT3 | `doebrite` | 2019-10-16 | *no known exploit yet*; thought to be `crumpet` hardware |
+| ❌ | Echo Dot 3rd gen refresh | C78MP8 | `crumpet` | 2019-10-16 | *no known exploit yet* (`kamakiri-donut` does not apply: issue [#260](https://github.com/Gamer92000/echo-dot-assist/issues/260)); nothing read off hardware for this model - no firmware unpacked, no board facts from a unit |
+| ❌ | Echo Dot 3rd gen with clock | 36EBT3 | `doebrite` | 2019-10-16 | *no known exploit yet*; thought to be `crumpet` hardware plus the clock display ([#178](https://github.com/Gamer92000/echo-dot-assist/issues/178)) - nothing read off hardware either |
 | ❌ | Echo 3rd gen | R9P2A5 | `pascal` | 2019-10-16 | *no known exploit yet*; `crumpet`'s boot chain ([#178](https://github.com/Gamer92000/echo-dot-assist/issues/178)) |
 | ❌ | Echo Studio (rev1) | O2T2V3 | `octave` | 2019-11-07 | *no known exploit yet* |
 | ❌ | Echo Flex | C77A68 | `croissant` | 2019-11-14 | *no known exploit yet*; `crumpet`'s boot chain ([#83](https://github.com/Gamer92000/echo-dot-assist/issues/83)) |
@@ -49,7 +50,11 @@ ones with the way into each; [`README.md`](README.md) here says how to add a mod
 ✅ works, tried on one Echo of that model · 🚧 being worked on · ❌ not supported
 
 A port starts with an unlock. Only ✅ and 🚧 have a public one that the wiki or this project knows of, so work on the
-others cannot start yet. Vega OS is Amazon's newer system, not Android, and has not been looked at here.
+others cannot start yet. Vega OS is Amazon's newer system, not Android, and has not been looked at here. Nothing in this
+table counts as measured until its firmware has been read off a rooted unit of that model - unpacked into
+`firmware/<codename>/rootfs` and checked file by file: `crumpet` (the refreshed Echo Dot 3) has a firmware download named
+in issue [#260](https://github.com/Gamer92000/echo-dot-assist/issues/260), but nothing has been taken out of it, so its
+board facts are not written anywhere; the same holds for `doebrite`, and for every ❌ row here.
 
 Names, model numbers, codenames and dates come from the
 [Amazon device codenames](https://bitbyte.miraheze.org/wiki/Amazon_device_codenames) wiki as of 2026-11-01, which has no

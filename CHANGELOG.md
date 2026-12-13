@@ -2,6 +2,67 @@
 
 What changed for people using the Echo, newest first. Details and measurements are in [PLAN.md](PLAN.md).
 
+## 2026-12-08 — Echo Link Amp: a port that hears through its Line In jack
+
+- **The Echo Link Amp (`kyanite`) has a device directory and a way to hear.** That model has no microphones and no wake
+  word engine in its firmware at all, so what it plays into is what it listens to: hassmic records its Line In jack the
+  way the Amp's own line-in feature does (Android source 2998, 48 kHz stereo) and mixes that down to the audio Home
+  Assistant works with. The log says which input it got, and an input that is taken by another app or goes quiet is
+  reopened rather than given up on. What a model wants recorded is in its board file (`devices/kyanite/board.c`), and the
+  whole layer is checked without hardware by `make unit-linecap`.
+- **What plays into that jack can now play in the rest of the house.** "Stream Line In to Music Assistant" (Music page, off
+  by default) makes the Echo a *source* for Music Assistant: the jack goes out as it is - 48 kHz stereo, nothing added, no
+  equalizer, no volume - in pieces of 25 milliseconds, each stamped with when the Echo heard its first sample, so a server can
+  line the record up across every room instead of playing it late everywhere at once. The Echo also says whether anything is
+  on the line: switch the amplifier on and the record can start by itself, switch it off and it stops, while a quiet passage
+  between two tracks keeps playing. Muting the Echo sends nothing of its input out, and an Echo that was never paired has to
+  be approved for its input on purpose - approving it for music alone leaves the jack shut. Music Assistant needs 2.11 or
+  newer for this; checked without any hardware against the protocol's own reference library by `tests/fake_ma_source.py`
+  (`tests/run.py line-source`).
+- **On a model with no engine of its own, Home Assistant's wake word listens.** That is this model's default: it waits for
+  Home Assistant to start a run and then streams the line input. The settings page refuses "Amazon's engine" there and
+  says why, and until a microWakeWord model or a wake word plugin is added, every page and Home Assistant's "Wake word
+  engine" problem sensor say what to do about it.
+- It runs on a unit: one Amp is installed with it, comes up into hassmic at boot and was heard end to end over Home
+  Assistant - its identity and entity list, a run started by Home Assistant's wake word, the line input streamed back as
+  the request's audio, an announcement fetched and played through its own media path, and Identify on the ring. Music
+  Assistant playing through it was confirmed by ear on its line out. Its volume curve and music latency still have to be
+  measured. Its firmware is now unpacked and pinned (Amazon's
+  `update-kindle-kyanite-NS6564_user_5411_0010705249156.bin`),
+  the model builds for ARM against it, its stub lists were written from it, and CI builds it; reading that image also
+  corrected an early note here - none of this model's libraries is the Echo Input's build, only the same HAL family, so
+  nothing measured on another model is taken for granted. [`devices/kyanite/README.md`](devices/kyanite/README.md) says how
+  to unpack and build it and lists what is left, and [`docs/re-kyanite.md`](docs/re-kyanite.md) has everything read off the
+  unit and the image. Its stock apps are named by what their own manifests say rather than by their folder names - on this
+  model the assistant's app hides in a folder called `SpeechInteractionManager` while its package is the one that holds the
+  Line In recorder - and a new PC tool, `tools/manifest-package.py`, prints those names for any unpacked image so the next
+  port reads them instead of guessing.
+- **`scripts/setup.sh kyanite` installs it now.** The guided path is cupcake's on this model's chip: unlock and boot TWRP
+  by hand as the unlock thread says, Amazon's firmware into both slots (which wipes what the Echo collected), the Echo Dot
+  3's boot-root, then build, lock the Echo down, join Wi-Fi and install - with its own words for what this Amp needs: keep
+  its power adapter in (USB carries data but does not run it), do not guess at a recovery key combination, expect no wake
+  word or sound models to download, and find the output sockets by ear. An Amp that is already rooted skips straight to
+  the install. What the path cannot name yet is the unlock thread itself - not written for this model yet - so it says that
+  plainly instead of printing a link that goes nowhere, and its address has one line to fill in when the thread is up.
+- **The Amp's volume knob moves Home Assistant's volume.** On stock that knob does nothing: the kernel counts its pulses
+  and reports them as relative motion, Amazon's input reader opens the device, but no key layout of the image maps it, so
+  no key ever comes out. hassmic reads the pulses itself and turns them into the same 10 % steps the volume keys make -
+  the click, the light and Home Assistant told with them; here "the light" is the ring of LEDs inside the knob itself, which
+  fills as the level rises. It is an **endless** encoder - no clicks, no end stops, either way forever - so its numbers came
+  off a hand on a unit: three counts to a step, which is two steps to a careful half-turn and some five turns across the
+  range, and clockwise turning it up. `HASSMIC_KNOB_TRACE=1` writes every frame the driver sends into the Echo's log to read
+  such a thing (a background `getevent` does not outlive the adb session that started it there), and
+  `HASSMIC_ROTARY="<pulses>:<inverted>"` changes either number without a rebuild. Its press is read too and does nothing yet:
+  on this unit pressing it sends nothing at all, and the log says once what arrives if some other unit's does. Checked without
+  hardware by `make unit-rotary`, which feeds the driver's events through a pipe: leftover pulses wait for the rest of a turn,
+  a turn back spends them the other way, the end of the knob's range (its driver reports that as one huge delta) stays two
+  steps, the axis that moves first is the knob's - and its third run replays this unit's own trace at its board's numbers.
+- **`scripts/out-map.sh` finds out which of the Amp's sockets is which**, for whoever has a unit in front of its speakers:
+  the sound card names its outputs by nothing a person would recognise (`AOUT1`, `SDOUT2`, `Ext_Speaker_Amp_Switch`), and
+  Amazon's own mixer file names switches that this card does not even have. It asks one control at a time - turn something
+  down here, which socket went quiet? - and puts every control back where it started when it ends, however it ends, so the
+  answers can be taken with the Amp playing Music Assistant and nothing to undo afterwards.
+
 ## 2026-12-08 — Three small fixes found by the tests
 
 - **Deleting microWakeWord models one after the other no longer switches the wake word engine back to Amazon's**

@@ -393,6 +393,14 @@ $(OUT)/whisper_test: src/tools/whisper_test.c src/include/pryon_api.h $(STOCK)/l
 SOUND := $(if $(filter %wake_pryon.c,$(WAKE)),src/hassmic/sound_pryon.c,src/hassmic/sound_none.c)
 # So does whisper detection (whisper.h), with a model from Amazon (scripts/artifacts.sh).
 WHISPER := $(if $(filter %wake_pryon.c,$(WAKE)),src/hassmic/whisper_pryon.c,src/hassmic/whisper_none.c)
+# The Line In layer (linecap.c) goes with the Android backend on every model that uses it: a board of that family can name
+# its line input in record_inputs (board.h), and where none does the layer is there but never asked (audio_android.c's
+# cap_open keeps its own mic path).  Only audio_android.c calls linecap_*, so no other backend needs it.
+AUDIO := $(if $(filter %audio_android.c,$(AUDIO)),$(AUDIO) src/hassmic/linecap.c,$(AUDIO))
+# Line In as something the network can play (linesrc.h): on a model whose backend records a line input, it streams what
+# that recorder gives (linecap.c's raw tap came in just above); every other build takes the PC stand-in, so a source
+# session can be tested without an Amp (tests/fake_ma_source.py).  The host targets name the file they link outright.
+LINESRC := $(if $(filter %audio_android.c,$(AUDIO)),src/hassmic/linesrc_cap.c,src/hassmic/linesrc_file.c)
 
 RNNOISE := $(addprefix src/third_party/rnnoise/,denoise.c rnn.c rnn_data.c pitch.c kiss_fft.c celt_lpc.c)
 
@@ -435,7 +443,7 @@ build/web_assets.c: tools/embed.py $(foreach w,$(WEB),$(firstword $(subst :, ,$(
 
 # SYSLIBS (device.mk): NDK system libraries a backend needs beside the stock ones (-lOpenSLES on checkers): they come
 # with the NDK, so no stubs are needed for them.
-$(OUT)/hassmic: $(HASSMIC) $(BOARD) $(AUDIO) $(WAKE) $(SOUND) $(WHISPER) $(HASSMIC_H) $(OUT)/libmbedtls.a $(addprefix $(STOCK)/,$(LIBS))
+$(OUT)/hassmic: $(HASSMIC) $(BOARD) $(AUDIO) $(LINESRC) $(WAKE) $(SOUND) $(WHISPER) $(HASSMIC_H) $(OUT)/libmbedtls.a $(addprefix $(STOCK)/,$(LIBS))
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(MBEDTLS_INC) -Isrc/hassmic $(filter %.c,$^) -o $@ $(LDFLAGS) $(OUT)/libmbedtls.a -lm -ldl $(SYSLIBS) $(addprefix $(STOCK)/,$(LIBS))
 
@@ -443,7 +451,7 @@ $(OUT)/hassmic: $(HASSMIC) $(BOARD) $(AUDIO) $(WAKE) $(SOUND) $(WHISPER) $(HASSM
 # An object per file in build/host/, which both PC builds share: one cc over all files compiled them one after the
 # other, 42 s each, while make -j had nothing else to run (CI's prepare job: 51 s; now about 15).  The same flags as
 # that one cc had, every file; each object waits for every header and the build id, as the one cc did
-HOST_PC := $(BOARD) src/hassmic/audio_file.c src/hassmic/wake_none.c src/hassmic/sound_none.c src/hassmic/whisper_none.c
+HOST_PC := $(BOARD) src/hassmic/audio_file.c src/hassmic/linesrc_file.c src/hassmic/wake_none.c src/hassmic/sound_none.c src/hassmic/whisper_none.c
 host_obj = $(patsubst %.c,build/host/%.o,$(1))
 build/host/%.o: %.c $(HASSMIC_H) build/.device
 	@mkdir -p $(@D)
@@ -456,7 +464,7 @@ build/hassmic-host-screen: $(call host_obj,$(filter-out $(RING) $(SCREEN),$(HASS
 	cc $(filter %.o,$^) -o $@ build/libmbedtls-host.a -lpthread -lm -ldl -lopus -lz
 
 # ARM build with file audio but the device's wake word engine, for running under qemu-arm (tools/qrun.sh).
-$(OUT)/hassmic-qemu: $(HASSMIC) $(BOARD) src/hassmic/audio_file.c $(WAKE) $(SOUND) $(WHISPER) $(HASSMIC_H) $(OUT)/libmbedtls.a $(call STOCK_LIBS,libpryon.so libopus.so libz.so)
+$(OUT)/hassmic-qemu: $(HASSMIC) $(BOARD) src/hassmic/audio_file.c src/hassmic/linesrc_file.c $(WAKE) $(SOUND) $(WHISPER) $(HASSMIC_H) $(OUT)/libmbedtls.a $(call STOCK_LIBS,libpryon.so libopus.so libz.so)
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(MBEDTLS_INC) -Isrc/hassmic $(filter %.c,$^) -o $@ $(LDFLAGS) $(OUT)/libmbedtls.a -lm -ldl $(call STOCK_LIBS,libpryon.so libopus.so libz.so)
 
@@ -511,8 +519,8 @@ host: $(HOST_TESTS) $(OUT)/hassmic-qemu
 # Building blocks of the Sendspin client, checked against reference implementations (aiohttp, python noiseprotocol).
 UNIT := $(MBEDTLS_INC) src/hassmic/hash.c src/hassmic/ws.c src/hassmic/tls.c src/hassmic/net.c src/hassmic/logread.c src/hassmic/noise.c src/third_party/monocypher.c build/libmbedtls-host.a
 # One target per test, so make -j unit runs them side by side (tests/run.py does: most of them wait or compile).
-UNIT_TESTS := hash http ws noise ble_crypto micgain micend wakeauto afemeta wordtail wakealign wifimotion wifirssi ultrasound ambtemp jack spkgain tz apcountry geo statefile ledq micdenoise earsup dha_jwt a2dp_codecs cvsd msbc scoaudio \
-	sbc web_crypto web_tar web_soundpack web_matrix web_loudness ring_pack mww blueprint_dropin buttons buttons_privacy buttons_grab afe_parcel lux ring_band ringlive ringviz sounds wifictl ringbar volcurve band_map setup_wipe setup_fixed firmware kiosk backlight alexaoff trial \
+UNIT_TESTS := hash http ws noise ble_crypto micgain micend wakeauto afemeta wordtail wakealign wifimotion wifirssi ultrasound ambtemp jack spkgain tz apcountry geo statefile ledq micdenoise earsup dha_jwt a2dp_codecs cvsd msbc scoaudio linecap \
+	sbc web_crypto web_tar web_soundpack web_matrix web_loudness ring_pack mww blueprint_dropin buttons buttons_privacy buttons_grab rotary afe_parcel lux ring_band ringlive ringviz sounds wifictl ringbar volcurve band_map setup_wipe setup_fixed firmware kiosk backlight alexaoff trial \
 	screen ui touch json pb uninstall_boot sysinstall_aligners resample mixsteer fork_release plugrun plugmsg hmplugin plugin_store plugin_broker plugin_index logread ha_names call dropin web_browse web_rows web_wall netio \
 	zb_crypto notice triage esphome_version
 unit: $(addprefix unit-,$(UNIT_TESTS))
@@ -638,6 +646,9 @@ unit-micgain:
 unit-micend:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/micend_test.c src/hassmic/micend.c -lm -o build/micend_test && build/micend_test
+unit-linecap:
+	@mkdir -p build
+	cc -O2 -Wall -Wextra -Isrc/hassmic -DLC_STALLS=2 -DLC_WAIT_MS=20 tests/unit/linecap_test.c src/hassmic/linecap.c -o build/linecap_test && build/linecap_test
 unit-wakeauto:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/wakeauto_test.c src/hassmic/wakeauto.c -lm -o build/wakeauto_test && build/wakeauto_test
@@ -779,6 +790,12 @@ unit-buttons_privacy:
 unit-buttons_grab:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/buttons_grab_test.c src/hassmic/buttons.c -Wl,--wrap=ioctl -lpthread -o build/buttons_grab_test && build/buttons_grab_test build/buttons_grab.fifo && build/buttons_grab_test build/buttons_grab.fifo nokey
+unit-rotary:
+	@mkdir -p build
+	cc -O2 -Wall -Wextra -Isrc/hassmic -DTEST_ROTARY='"build/rotary_test.fifo"' \
+	  tests/unit/rotary_test.c src/hassmic/buttons.c -lpthread -o build/rotary_test \
+	  && build/rotary_test /dev/null && HASSMIC_ROTARY=6:1 build/rotary_test /dev/null \
+	  && HASSMIC_ROTARY=3:1 build/rotary_test /dev/null
 unit-afe_parcel:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/afe_parcel_test.c src/hassmic/afe_parcel.c -o build/afe_parcel_test && build/afe_parcel_test

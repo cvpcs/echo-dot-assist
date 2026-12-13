@@ -8,6 +8,8 @@
 # byte (checked below): the linker only records names, and orders the exported ones as the libraries list them.  Run it
 # again when the code starts using another function of a stock library; the check then fails until it has.
 #   tools/mkstubs.sh [codename...]      default: every model with a device.mk; their firmware must be unpacked
+# The LIBS line of a device.mk is read here with sed, not by make: keep it a bare list, a comment on that line becomes
+# names of libraries to write stubs for (devices/<codename>/stubs/<word>.syms, all empty, and the build then fails).
 set -e
 export LC_ALL=C                         # sort and comm must agree on the order
 cd "$(dirname "$0")/.."

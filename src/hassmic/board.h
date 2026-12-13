@@ -5,6 +5,15 @@
  * (audio.h, wake.h) rather than an #ifdef. */
 #ifndef BOARD_H
 #define BOARD_H
+/* One try at the assistant's recorder for a model whose only audio input is a line-level jack (the Echo Link Amp's Line
+ * In): Android's audio_source_t to ask for, and what to ask it at.  record_inputs below lists them in order; linecap.c
+ * works through the list until one opens. */
+struct board_input {
+    int source;                     /* Android's audio_source_t: 0 ends the list */
+    unsigned rate;                  /* Hz: a whole multiple of 16000, which is what linecap.c decimates by */
+    unsigned mask;                  /* Android's audio_channel_mask_t, as this model's HAL declares that input */
+    unsigned channels;              /* how many channels a frame of that mask holds (1 or 2): what is mixed to mono */
+};
 
 struct board {
     int kiosk;                      /* device.conf has KIOSK_PACKAGE: the Kiosk Satellite settings exist */
@@ -33,6 +42,13 @@ struct board {
     const char *privacy_button;     /* input device of the mute button itself, where the driver reports the latch late (athena:
                                        its gpio-privacy holds the enable line 1 s, then changes state); NULL: no early notice */
     int privacy_settle_ms;          /* with privacy_button: how long a press is believed before the latch must have confirmed it */
+    const char *rotary;             /* input device of a rotary volume knob (EV_REL deltas), NULL where there is none.  The Echo
+                                       Link Amp's front knob: the kernel counts its pulses (volumectrl@0, REL_X/REL_Y) and Amazon's
+                                       InputReader opens it, but no key layout maps it (nothing in /system/usr/keylayout names it),
+                                       so on stock it goes nowhere - buttons.c takes the deltas as volume steps itself */
+    int rotary_per_step;            /* with rotary: pulses of the knob that make one 10 % step; 0 = 1.  The kernel driver counts
+                                       every pulse, and a detent can carry more than one (measured per model) */
+    int rotary_invert;              /* 1: turning the knob clockwise lowers the volume (which way its pulses run is measured) */
 
     /* Bluetooth: raw HCI (H4) character device, the init service that owns it in stock, where the address is stored */
     const char *bt_dev;
@@ -41,6 +57,19 @@ struct board {
 
     /* stock assets */
     const char *wake_id;            /* id of the firmware's own wake word model */
+    int no_wake_engine;             /* the firmware has no wake word engine of its own (kyanite: no libpryon.so): nothing
+                                       here can hear a wake word unless a plugin or a microWakeWord model can, so Home
+                                       Assistant's engine is this model's default and "amazon" is refused (main.c) */
+    struct board_input record_inputs[3];
+                                    /* the assistant's capture where there is no microphone at all: the recorders to try,
+                                       in order (linecap.c).  The first of them source 0: the mic models' path, which is
+                                       audio_android.c's own (OpenSL ES preset, or libmedia's AudioRecord) */
+    int line_source;                /* this model has a line-level input a person plugs real audio into (the Echo Link
+                                       Amp's Line In jack), so it can offer it to Music Assistant as a source the rest of
+                                       the house plays (linesrc.h, sendspin.c).  A board with record_inputs but no such
+                                       jack - another Echo heard over Bluetooth, say - leaves it 0: what is on that jack
+                                       is not something anyone chose to broadcast */
+
     const char *wake_manifest;
     const char *earcon_dir;         /* with trailing slash */
     /* where the firmware has no earcon folder: stock's sound name -> an entry of a stock app (APK) holding it, stored

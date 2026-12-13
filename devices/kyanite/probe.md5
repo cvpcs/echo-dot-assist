@@ -1,0 +1,6 @@
+9fb5131317cb91745d50675a25546771  lib/libasp.so
+164eb46f99d9f2dec914644bc997993e  lib/libaspclient.so
+f4232ff2a830dd3399982efdf77b17ce  lib/libaudioflinger.so
+7e18117f996a1a7930f4d77c6dcbc645  vendor/lib/hw/audio.primary.mt8167.so
+21801acb439d8ec1f7b00c1688f89c87  lib/libled_hal.so
+331b43efadd2436cc25562db3c683175  bin/ledcontroller

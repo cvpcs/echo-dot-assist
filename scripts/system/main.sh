@@ -296,6 +296,15 @@ tz_set() {
 AVAHI_SVC=/data/misc/avahi/services/hassmic.service
 avahi_start() {
     local conf=/system/etc/avahi-daemon.conf node i=0
+    # Not every Fire OS image carries avahi: the Echo Link Amp has no avahi-daemon anywhere under /system, its mdnsd is
+    # never started and nothing listens on UDP 5353 (read off a unit 2026-12-08).  Our service file is still written -
+    # hassmic rewrites it when Home Assistant sets the encryption key - but nothing announces it, so Home Assistant has to
+    # be given this Echo's address by hand (devices/kyanite/README.md); setup over Bluetooth (Improv) does not need it.
+    # Said once per run: netaddr asks again on every new address (netaddr.c).
+    command -v avahi-daemon > /dev/null || {
+        [ -n "$mdns_none" ] || { echo "mDNS: no avahi-daemon in this image, the service file is written but nothing announces it"; mdns_none=1; }
+        return 1
+    }
     node=$(sed -n 's|^ *<name>\([a-z0-9-]*\)</name>$|\1|p' $AVAHI_SVC 2>/dev/null)
     if [ -n "$node" ]; then
         # enable-dbus=warn: on the Echo Show D-Bus runs but its policy keeps org.freedesktop.Avahi from root, and avahi
@@ -310,6 +319,7 @@ avahi_start() {
     # --no-proc-title: avahi rewrites its argv/environment memory for the title ("avahi-daemon: running [...]"), and
     # started without a terminal on the Echo Show it died two seconds in, its parent shell with it (2026-10-13)
     avahi-daemon -f $conf --no-drop-root --no-proc-title > /dev/null 2>&1 &
+    echo "mDNS: avahi started${node:+ as $node}"
 }
 
 # >>> kiosk (tests/unit/kiosk_test.py runs this block)
@@ -768,7 +778,8 @@ netwatch() {
         fwcheck
         if f=$(take mdns); then
             why=$(dd if=$f bs=60 count=1 2>/dev/null | tr -cd 'a-zA-Z0-9 '); rm -f $f
-            [ -f $AVAHI_SVC ] && { echo "mDNS: announcing again (${why:-asked for}), avahi restarted"; avahi_start; }
+            # what came of it is avahi_start's to say (a model without avahi-daemon has nothing to restart: kyanite)
+            [ -f $AVAHI_SVC ] && { echo "mDNS: announcing again (${why:-asked for})"; avahi_start; }
         fi
         if a=$(ifconfig $WLAN 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p'); [ -n "$a" ]; then
             miss=0 nodhcp=0

@@ -90,8 +90,9 @@ bursts of 8 with only the best fed to the filter (spec #303, 2026-10-21, after 1
 
 Tested: `tests/fake_ma_sendspin.py` against 10.2.1 and, with `--legacy`, 9.1.1, both strict
 (`allow_noncompliant_clients=False`), so any flag fails the test; `tests/fake_screen.py` (metadata, artwork) against
-10.2.1, strict too. Not run: a real MA 2.10.8; Sendspin's fragments (E9; WebSocket continuation frames are, in
-`tests/unit/ws_ref.py`); a volume change during a re-handshake.
+10.2.1, strict too; `tests/fake_ma_source.py` (the source role: what the hello offers, line sense, and a pcm stream of the
+Line In jack out) against 10.2.1, strict too. Not run: a real MA 2.10.8 (a server that takes a source is 2.11 or newer);
+Sendspin's fragments (E9; WebSocket continuation frames are, in `tests/unit/ws_ref.py`); a volume change during a re-handshake.
 
 ## 1. Connection establishment
 Transport is always plain `ws://` (spec:165); security is Noise inside the WebSocket.

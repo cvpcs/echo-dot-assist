@@ -229,6 +229,73 @@ Run in this order. Each step says what it proves.
       streams.  Muted: main's `mics_off`/`mics_on` (b294fa0's review), which the PR had in its own form.  Runs beside a
       reply keep their bound (3 failures a reply, PR #134).  `tests/fake_ha_remote_retry.py` (the wait at 1 s to 4 s,
       `HASSMIC_REMOTE_RETRY`); not tried on an Echo with a wake word engine taken away
+- [~] The Echo Link Amp (`kyanite`) as a satellite that hears through its Line In jack (read off a rooted unit
+      2026-12-07, unpacked and built 2026-12-08; `devices/kyanite/`, `src/hassmic/linecap.c`, `docs/re-kyanite.md`): an
+      MT8167 Echo (Fire OS 6.5.6.4 NS6564/5411, A/B system-as-root, armv7 userland on a 4.4.22+ arm64 kernel) with **no
+      microphones at all** and no wake word engine - `libpryon.so`, `libwakewordserver_jni.so` and `/system/local/models/`
+      are absent, and `vendor/etc/audio-algorithms/AFE.cfg` says `"Num Mics" : 0`, both verified in the unpacked image.
+      What it does have is the HAL's only real input, the **Line In jack**: stock's own line-in feature records it as
+      Android source **2998** at 48 kHz stereo (`dumpsys media.audio_flinger` showed `1 track active: client
+      audio@2.0-service (amazon.speech.sim)` before anything was started), and `/system/etc/audio_policy_configuration.xml`
+      gives that devicePort PCM_16_BIT/**48000** only, masks mono + stereo - the 8000-48000 range is the `primary input`
+      mixPort's, not the jack's.  The HAL carries the same `AudioALSACaptureDataClientLineIn` capture client and
+      `getAspPipelineType` as cupcake's, but it is *not* cupcake's build: none of this unit's six probe hashes matches the
+      Echo Input's (`libasp.so` 9fb51313... against d482f825..., the HAL 7e18117f... against 31ffe322...) - what was first
+      written down here as "cupcake's, byte for byte" was cupcake's numbers, never compared with the unit; both columns are
+      in `docs/re-kyanite.md` now.  What the port does: `board.record_inputs` lists Line In (2998, 48 kHz stereo) then MIC,
+      `linecap.c` records through libmedia's AudioRecord and sums plus decimates to the core's 16 kHz mono
+      (`make unit-linecap`: stereo to mono, exact decimation by 3 and 4 at both boundaries, a half group carried across
+      reads, a reopen that starts again at the top of the board's list after a stall, a second input accepted as fallback,
+      buffer-overrun counts not counted as data), and `board.no_wake_engine` makes Home Assistant's wake word this model's
+      default, with the page's rows and Home Assistant's "Wake word engine" problem sensor saying what is left to do.
+      Built: against `firmware/kyanite/rootfs` (package `update-kindle-kyanite-NS6564_user_5411_0010705249156.bin`,
+      SHA-256 9ddbf1278780bc39b07a3497f0ddc8b3352a48b55da2a4e8020bc0420a8284a3, its `system.img` read with
+      `tools/payload_dump.py` and unpacked by `debugfs rdump`; the image's root holds `system/` and `system/vendor/`) -
+      `make DEVICE=kyanite` links clean on the first try, which is the first time this session's rewrite of `linecap.c`'s
+      reopen rule, its new two-candidate list in `board.h` and the `board.record_inputs[0]` guard in `audio_android.c` were
+      ever compiled for ARM; `tools/mkstubs.sh kyanite` then wrote `stubs/{libopus,libz}.syms` from this firmware (its own
+      lists - 14 and 6 names where cupcake has 17 and 8, no libpryon here) and reported the STUBS-linked binary identical,
+      so `kyanite` is in CI's matrix.  That last step needs r21e's GNU `as` (the stubs are assembly built with
+      `-fno-integrated-as`; a newer NDK's clang has no partner for it and stops on `-EL`).  Left, all of it needing
+      hardware: the install itself (done by hand 2026-12-08; `devices/kyanite/setup.sh` since then walks the route
+      cupcake's does - unlock into TWRP, Amazon's package into both slots, donut's boot-root - and only R0rt1z2's thread
+      for this model is missing, so its `XDA` line waits empty until he posts it),
+      whether an OpenSL ES *player* opens there (capture never needed one; if a player refuses,
+      playback moves onto libmedia's AudioTrack beside the recorder), which record source Line In answers for us and what
+      the HAL does when stock takes the input mid-stream, the line out's volume curve (`tools/vol-curve.py`;
+      `board_vol_dot2` stands in, so `make unit-volcurve` prints a todo for kyanite) and `board.music_latency_ms` (70 ms
+      stands in until the latency station measures it), whether `com.amazon.asp` can be disabled at all (libasp's client
+      registers with its `audiosignalprocessor` service, so it stays running; `amazon.speech.sim`, whose APK is not even in
+      this image, is the one proved necessary), and the setup packages' names read off kyanite's own manifests
+- [x] An Echo's Line In jack as a `source@v1` for Music Assistant (2026-12-08/09, the Amp's first use; `src/hassmic/sendspin.c`,
+      `src/hassmic/linesrc.h`, `tests/fake_ma_source.py`): what is plugged into a line-level input can play in every other
+      room. The hello offers `source@v1` only to a spec 1.0 server whose `server/hello` names pcm among its
+      `source@v1_support.supported_codecs` (9.1.1 has no such role, and flac we cannot give it), on a model with a line input
+      (`board.line_source`, `linesrc.h`), and only while the owner's "Stream Line In to Music Assistant" is on - off by
+      default, since what a jack anyone in the house can plug into may carry is the owner's call.
+      `source@v1_support.features.line_sense: true` says we report the jack, which is what "start the record when the player
+      is switched on" waits for. What goes out: the jack raw (48 kHz stereo s16), as binary type 12 with a µs stamp of the
+      chunk's *first sample*, staged in whole chunks - measured median and longest 25 ms at 4800 bytes, where reading what a
+      5 ms poll happened to catch sent a trickle of 4-24 bytes, ~40 % of the wire overhead for nothing; never over the 150 ms
+      a server takes. The stamp is `linesrc_waiting()` frames old on purpose (measured over LAN: median 27 ms from capture to
+      arrival), because a source cannot hand audio out ahead of hearing it and Music Assistant drops capture older than half a
+      second rather than play it late everywhere at once. Line sense is the level of what was read (-120 dBFS when nothing
+      came *and* none is queued behind it - a block not arrived yet is not silence), held 200 ms coming up and 2 s going quiet
+      (the gap between two tracks is the same record, and Music Assistant keeps a source playing for a minute after "absent"
+      anyway); while the role is active every `client/state` carries the `source` object, including the first of a fresh role,
+      where it reads absent before anything has ever been measured - a strict server (`allow_noncompliance` off) raises on a
+      state without it. Mute sends nothing out; so do the end of the session and the input changing shape (another rate needs a
+      fresh ask, not the same stream). Measured against aiosendspin 10.2.1 as a strict server in `tests/fake_ma_source.py`
+      (`tests/run.py line-source`): an 8 s 440 Hz tone through the stand-in jack, checked for the offer, the approvals, the
+      signal, the announced format, whole-frame chunks of 25 ms, stamps that never step back and move with the audio, the tone
+      by FFT at its level (rms 0.18 full scale), the stop command ending it on both sides with nothing after, and the record
+      running out into "absent" 2.6-4.6 s after the wait began. Two findings worth keeping: a server activates `source@v1` only
+      with pairing or an approval of the *source* family on purpose (`trust_unpaired(cid, approved_roles={"source"})`) - being
+      approved for music leaves the jack shut, which is the right way round; and every timestamp in this protocol is
+      CLOCK_MONOTONIC_RAW microseconds (aiosendspin's `clock.py`), so a test comparing a stamp with Python's
+      `time.monotonic()` saw 9.7 s of "stale" capture that was nothing but NTP slewing - ask the server for its own clock
+      (`hassmic`'s `raw_us()` is raw for the same reason). Left: a real Music Assistant (≥ 2.11, stable has none of this yet),
+      and what the Amp's HAL does with the input while a second reader wants it.
 - [~] Bluetooth proxy latency (issue #167, 2026-11-12/13): the Idasen desk stutters through a Dot 2, not through an ESP32
       proxy (the report). HA's `idasen_desk` (idasen-ha 3.0, idasen 0.14) moves by a loop: write the target with response
       (bleak 3 picks with-response when the characteristic has it), sleep 100 ms, GATT read of height and speed; the desk
@@ -863,7 +930,7 @@ Run in this order. Each step says what it proves.
       (always sent); 1.16 (proxy acks) not taken. aioesphomeapi 46.4.1 -> 46.25.0 (HA 2026.11's) for the tests.
       Not implemented: PIN pairing (CPace: SHA-512 + Elligator2) → refused with `pair/abort method_not_supported`;
       metadata/artwork roles (no display). Installed and in daily use. Missing: listening test against another synced player in the
-      same room (trim with MA's static delay); an absolute measurement per model in place of the one 70 ms: the station and the results in `docs/sendspin-latency.md`; the station built (Pi 4 + INMP441, `tools/latency-station/`), its clock tie -0.03 ppm against CLOCK_MONOTONIC_RAW; first runs 2026-12-02: the Dot 5 plays 40.4 ms early at 20 cm (std 0.42 ms; the INMP441's group delay 17.2/fs = 358 µs from its datasheet taken off), its own latency ~30 ms against the 70 ms assumed (a 10 cm run's -18 ms was a peak inside a search window that began 20 ms early, after the direct sound); three more at 10 cm: -44.5, -46.4, -37.1 ms, each run's result minus its mixsteer reference -24.95 ± 0.55 ms at both distances: the reference moves by ~10 ms per stream and the sound with it, so the Dots' music queue should be the mixer's count (the reference a correction), and the Dot 5's output latency after that count is ~45 ms.  Built 2026-12-02: `board.music_latency_ms` (cannoli 45), mixsteer.h's `absolute` (the model steered onto the count from the reading that takes the mean, the same 20 s follower; held as before where unmeasured); `make unit-mixsteer` with the mixer's pickup 0/10/22 ms: held 0/10.3/22.1 ms off, onto the count 65.0/65.1/65.0 (K + half a block, whatever the pickup).  Checked on the Dot 5 with the station's page (2026-12-02, 6 runs x 30 chirps at 10 and 20 cm, 70 s of stream first): +0.88 ms, run medians +0.63..+0.90 and one +1.72 (before: -35.25 and -50.98 in one session), the distances +0.85/+0.90; cannoli's music_latency_ms 45 -> 46.  Pushed to the Dot 5 and the Dot 2 (unchanged there: not measured).  The Dot 2 the same day with the station (6 runs, 70 counted, the old mode): runs -28.43..-39.56 ms, 11 ms apart, each run's std 0.03-0.69: the same per-stream offset.  Then, the maintainer's decision: steered onto the count on every mixer model (audio_mixer.c ms_reset absolute 1), measured or not: one meaning for every measurement.  Not measured then, 70 standing in: biscuit, donut, radar, laser (the mixer; measured 2026-12-02/03, below); the Android models (checkers, cronos, crown, athena, cupcake) count from their AudioTrack model, also 70 standing in.  The Show 5 with the station (2026-12-02): 133 ms late with 70 counted, runs 7.7 ms apart, each steady: the slots' count against AudioFlinger's 24 ms cycle (a ±8 ms sawtooth, the phase each stream's own) plus whatever AudioTrack and the HAL hold.  `src/tools/sltime.c` (AudioTrack::getTimestamp of the OpenSL player's track, found by its vtable inside libwilhelm's CAudioPlayer and the player as its callback's user data): six streams 162.1 ms behind the slots, each within 0.14 ms of the others' means, std 4.7 (the sawtooth).  Built 2026-12-03: `music_ahead_us` (audio.h), audio_android.c `t_queued_us`: timing from the timestamp, pacing still by the slots (paced by the timestamp the writer starved AudioTrack, whose first timestamp comes 5-200 ms after the start and only while fed); until it comes the slots + what the last stream was behind them + what its first timestamp added (within ±8 ms of the first timestamp on the Show 5); none in 1 s: the slots alone, logged.  Tried: waiting for the first timestamp with silence (80 ms more queued and still a drop), dropped.  hassmic streams on the Show 5: 153-165 ms behind the slots per stream, now followed; each stream still resyncs ~100 ms at its start (the pipeline deeper than the server's first lead).  athena: libaudioclient.so's AudioTrack, TrackPlayerBase's mAudioTrack at +52, a scan one level deeper; cronos: checkers' libwilhelm; crown, cupcake: their own builds, the symbols there: untried.  Measured with the timestamp (2026-12-03, the station, 70 counted, 6 runs x 30 chirps at 10 and 20 cm): -32.50 ms, run medians -32.32..-33.04 (five within 0.21 ms; before: 7.7 ms apart), the timestamp 160.2-163.2 ms behind the slots per stream; only the first stream after the restart resynced (-28.8 ms), none of the five after it; checkers' music_latency_ms 38.  The Echo 2 with the station (2026-12-03, the count followed, 70 counted, 6 runs x 30 chirps at 10 and 20 cm, 22 C): +51.68 ms late, run medians +50.65..+52.58 (10 cm +50.65/+51.53/+52.28, 20 cm +52.05/+51.50/+52.58), std 0.18-0.42 a run, the first run gliding +1.25 ms over its 30 s; radar's music_latency_ms 122.  The Dot 2 the same way (2026-12-03, 23 C): +24.58 ms late, run medians +24.09..+25.13 (10 cm +25.13/+24.40/+24.99, 20 cm +24.29/+25.08/+24.09; before the count was followed 11 ms apart), std 0.18-0.42 a run; biscuit's music_latency_ms 95.  The Dot 3 the same way (2026-12-03, the test Dot, 23 C): -9.75 ms early, run medians -9.05..-10.24 (10 cm -9.42/-9.52/-10.24, 20 cm -9.05/-9.92/-9.88), std 0.07-0.25 a run; donut's music_latency_ms 60.  The Echo 4 with the station (2026-12-02, on the build that followed the count, 22 C): +20.02 ms late, run medians +20.09/+20.33/+20.21 at 10 cm, +19.78/+19.76 at 20 cm (a sixth run's chirps outside its recording), std 0.11-0.20 a run; laser's music_latency_ms 90: every mixer model measured (brownie later, 2026-12-06: 47, its section).  Not yet: the first stream after a start (nothing learnt: up to ~150 ms dropped at its start); cronos, crown, athena, cupcake untried, 70 standing in
+      same room (trim with MA's static delay); an absolute measurement per model in place of the one 70 ms: the station and the results in `docs/sendspin-latency.md`; the station built (Pi 4 + INMP441, `tools/latency-station/`), its clock tie -0.03 ppm against CLOCK_MONOTONIC_RAW; first runs 2026-12-02: the Dot 5 plays 40.4 ms early at 20 cm (std 0.42 ms; the INMP441's group delay 17.2/fs = 358 µs from its datasheet taken off), its own latency ~30 ms against the 70 ms assumed (a 10 cm run's -18 ms was a peak inside a search window that began 20 ms early, after the direct sound); three more at 10 cm: -44.5, -46.4, -37.1 ms, each run's result minus its mixsteer reference -24.95 ± 0.55 ms at both distances: the reference moves by ~10 ms per stream and the sound with it, so the Dots' music queue should be the mixer's count (the reference a correction), and the Dot 5's output latency after that count is ~45 ms.  Built 2026-12-02: `board.music_latency_ms` (cannoli 45), mixsteer.h's `absolute` (the model steered onto the count from the reading that takes the mean, the same 20 s follower; held as before where unmeasured); `make unit-mixsteer` with the mixer's pickup 0/10/22 ms: held 0/10.3/22.1 ms off, onto the count 65.0/65.1/65.0 (K + half a block, whatever the pickup).  Checked on the Dot 5 with the station's page (2026-12-02, 6 runs x 30 chirps at 10 and 20 cm, 70 s of stream first): +0.88 ms, run medians +0.63..+0.90 and one +1.72 (before: -35.25 and -50.98 in one session), the distances +0.85/+0.90; cannoli's music_latency_ms 45 -> 46.  Pushed to the Dot 5 and the Dot 2 (unchanged there: not measured).  The Dot 2 the same day with the station (6 runs, 70 counted, the old mode): runs -28.43..-39.56 ms, 11 ms apart, each run's std 0.03-0.69: the same per-stream offset.  Then, the maintainer's decision: steered onto the count on every mixer model (audio_mixer.c ms_reset absolute 1), measured or not: one meaning for every measurement.  Not measured then, 70 standing in: biscuit, donut, radar, laser (the mixer; measured 2026-12-02/03, below); the Android models (checkers, cronos, crown, athena, cupcake) count from their AudioTrack model, also 70 standing in.  The Show 5 with the station (2026-12-02): 133 ms late with 70 counted, runs 7.7 ms apart, each steady: the slots' count against AudioFlinger's 24 ms cycle (a ±8 ms sawtooth, the phase each stream's own) plus whatever AudioTrack and the HAL hold.  `src/tools/sltime.c` (AudioTrack::getTimestamp of the OpenSL player's track, found by its vtable inside libwilhelm's CAudioPlayer and the player as its callback's user data): six streams 162.1 ms behind the slots, each within 0.14 ms of the others' means, std 4.7 (the sawtooth).  Built 2026-12-03: `music_ahead_us` (audio.h), audio_android.c `t_queued_us`: timing from the timestamp, pacing still by the slots (paced by the timestamp the writer starved AudioTrack, whose first timestamp comes 5-200 ms after the start and only while fed); until it comes the slots + what the last stream was behind them + what its first timestamp added (within ±8 ms of the first timestamp on the Show 5); none in 1 s: the slots alone, logged.  Tried: waiting for the first timestamp with silence (80 ms more queued and still a drop), dropped.  hassmic streams on the Show 5: 153-165 ms behind the slots per stream, now followed; each stream still resyncs ~100 ms at its start (the pipeline deeper than the server's first lead).  athena: libaudioclient.so's AudioTrack, TrackPlayerBase's mAudioTrack at +52, a scan one level deeper; cronos: checkers' libwilhelm; crown, cupcake: their own builds, the symbols there: untried.  Measured with the timestamp (2026-12-03, the station, 70 counted, 6 runs x 30 chirps at 10 and 20 cm): -32.50 ms, run medians -32.32..-33.04 (five within 0.21 ms; before: 7.7 ms apart), the timestamp 160.2-163.2 ms behind the slots per stream; only the first stream after the restart resynced (-28.8 ms), none of the five after it; checkers' music_latency_ms 38.  The Echo 2 with the station (2026-12-03, the count followed, 70 counted, 6 runs x 30 chirps at 10 and 20 cm, 22 C): +51.68 ms late, run medians +50.65..+52.58 (10 cm +50.65/+51.53/+52.28, 20 cm +52.05/+51.50/+52.58), std 0.18-0.42 a run, the first run gliding +1.25 ms over its 30 s; radar's music_latency_ms 122.  The Dot 2 the same way (2026-12-03, 23 C): +24.58 ms late, run medians +24.09..+25.13 (10 cm +25.13/+24.40/+24.99, 20 cm +24.29/+25.08/+24.09; before the count was followed 11 ms apart), std 0.18-0.42 a run; biscuit's music_latency_ms 95.  The Dot 3 the same way (2026-12-03, the test Dot, 23 C): -9.75 ms early, run medians -9.05..-10.24 (10 cm -9.42/-9.52/-10.24, 20 cm -9.05/-9.92/-9.88), std 0.07-0.25 a run; donut's music_latency_ms 60.  The Echo 4 with the station (2026-12-02, on the build that followed the count, 22 C): +20.02 ms late, run medians +20.09/+20.33/+20.21 at 10 cm, +19.78/+19.76 at 20 cm (a sixth run's chirps outside its recording), std 0.11-0.20 a run; laser's music_latency_ms 90: every mixer model measured (brownie later, 2026-12-06: 47, its section).  Not yet: the first stream after a start (nothing learnt: up to ~150 ms dropped at its start); cronos, crown, athena, cupcake untried, kyanite not built for yet, 70 standing in on all of them
       **Sendspin 1.0 beside the 9.1.1 dialect (2026-10-26, GitHub issue #64).** MA 2.10.8 pins aiosendspin 10.2.1 (2.10.4 and
       2.10.6: 9.1.1), which implements spec 1.0 and tolerates the old wire with a warning per difference ("non-compliant
       client ...: client/hello declared player supported_commands, superseded by client/state", list-shaped
@@ -3973,7 +4040,8 @@ Run in this order. Each step says what it proves.
       devices/README.md "Volume curve" makes it part of porting.  Measured: biscuit (2026-10-17), checkers (2026-10-27),
       laser (2026-11-28), brownie (2026-12-06, one unit, through the speaker in its own micRaw: volcurve.c).
       Still the stand-in: donut, radar (mixer: a tone in micRaw per volume), crown, cronos, athena,
-      cupcake (tools/vol-curve.py; cupcake through a speaker on its line out), cannoli.
+      cupcake (tools/vol-curve.py; cupcake through a speaker on its line out), cannoli, kyanite (the Echo Link Amp plays
+      through its line out: the same measurement there, with an Echo's microphone beside it at the amp's output).
       Laser needed a path of its own: its own micRaw is not free to mixcap and a bare mixplay never drives its speaker
       (the mixer only runs the output while hassmic itself plays), so a dev-build tone hook played a multitone on
       hassmic's TTS/Music stream and an Echo Dot 2 ~10 cm away recorded it (micRaw), volume stepped with the keypad.
@@ -4440,6 +4508,57 @@ Run in this order. Each step says what it proves.
       `boot` keeps the pinned build, its boot.img is that build's); athena, with no firmware step, asks where it
       differs (`device_check_firmware`; the setup asks itself in `firmware_accept`: under `task` a question on
       `/dev/tty` waited unseen).  `tests/unit/firmware_test.sh` runs the real probe.sh against a stand-in adb.
+- [ ] Echo Link Amp (`kyanite`, read off a rooted unit 2026-12-07; `docs/re-kyanite.md`): the device directory, the Line In
+      capture layer (`src/hassmic/linecap.c`, tests/unit/linecap_test.c) and what the core does with no wake word engine
+      (`board.no_wake_engine`: Home Assistant's wake word by default, "Amazon's" refused, `main.c`) are in the tree, built for
+      ARM against this firmware and in CI's matrix (`STUBS=1`); and it is installed on one unit (2026-12-08), heard end to
+      end over Home Assistant - its identity and entity list, a run started by Home Assistant's wake word, the line input
+      streamed back as that request's audio, an announcement fetched and played through its own media path
+      (`idle -> speaking`), Identify on its LED - with `amazon.speech.sim` off the partition
+      (`priv-app/SpeechInteractionManager` gone, no `speech` package left) and Music Assistant confirmed by ear on the line
+      out.  What the unit proved: Fire OS 6.5.6.4
+      (NS6564) on an MT8167, Android 7.1.2 headless, A/B system-as-root with `/sepolicy`, and its Line In jack as the HAL's
+      only real input (`AUDIO_DEVICE_IN_LINE`, masks 0xc and 0x10) recorded by stock as source 2998 at 48 kHz stereo
+      (audio_flinger + audio_policy dumps, `MultiMedia1_Capture` RUNNING): the board's first try, MIC/16 kHz mono its second.
+      Its own shape: no microphones at all (`AFE.cfg` "Num Mics" : 0), no libpryon and no `/system/local/models`.
+      Firmware pinned and unpacked (`update-kindle-kyanite-NS6564_user_5411_0010705249156.bin`, SHA-256
+      9ddbf1278780bc39b07a3497f0ddc8b3352a48b55da2a4e8020bc0420a8284a3), and `probe.md5` read off that image: **none** of its
+      six files is cupcake's build (NS6564 against NS6575).  An earlier pass had copied cupcake's hashes in and called the
+      audio stack "byte for byte" - unpacking the package is what showed it wrong, and it is why no offset, symbol address or
+      measured number crosses from the Echo Input to this model without being re-read here.  `tools/manifest-package.py`
+      (new: reads the manifest root's `package` attribute out of Android's binary XML, for any model's unpacked image) named
+      its APKs: the assistant is `amazon.speech.sim`, shipped in `priv-app/SpeechInteractionManager` - proved by dumpsys to
+      hold the Line In recorder from boot and on this partition, so `STOCK_APPS_OUT` takes it off with the rest (pm disable
+      does not hold Amazon's persistent apps); Fire OS's Settings hides inside `CSMBluetoothV2KBluetoothController`
+      (`com.android.settings`) and `FireOSDownloadProvider` is Android's own download provider, both kept in;
+      `com.amazon.asp`'s two services (`com.amazon.device.echoaudioservice`, `com.amazon.device.audiocontrol.ac`) stay
+      enabled until a unit shows what libasp's client does without them.
+      Left: what the HAL does when another app takes the Line In while we hold it (stock's holder is gone from this unit, so
+      that has to be tried with something of our own); the volume curve of the line out and `music_latency_ms`; which socket
+      each output control feeds - card 0 idles with `CS42526 Volume Control AOUT1` and `AOUT3` at `255 255`, `AOUT2` at
+      `0 0`, `Ext_Speaker_Amp_Switch` Off and `CS8422 SDOUT1/SDOUT2 Mute` Off, while its `/vendor/etc/mixer_paths.xml` names
+      `LINEOUT Mux`/`HPOUT Mux` that this kernel does not expose (what it has instead is a matrix of `O0n Ixx Switch` BOOLs,
+      and `DL1 Timestamp`/`HDMI Timestamp` are not settings but counters that change on every read), so
+      `scripts/out-map.sh` settles the sockets by ear and puts the card back afterwards; and the unlock thread a new unit's
+      owner needs - R0rt1z2 has not written it for this model yet, though the route itself is cupcake's and donut's chip:
+      `INSTALL=twrp-ab` matches its layout (A/B system-as-root, policy at the root of `system`).  So
+      `devices/kyanite/setup.sh` (2026-12-08) walks that route - unlock into TWRP, Amazon's package into both slots (which
+      wipes what the Echo collected), donut's boot-root, then build, lock down, join Wi-Fi and install (`scripts/setup.sh
+      kyanite`) - with its `XDA` line left empty until his thread is up: `unlock_thread` then says the thread is not
+      published rather than print a link that goes nowhere, and an Amp rooted already skips those three steps.  Fill in the
+      address, and what the tool is called there, when it lands.  The
+      volume knob is decoded and tuned on a unit (`board.rotary`, `buttons.c`, docs/re-kyanite.md): Amazon's InputReader opens
+      `volumectrl@0` but maps no code of it, so on stock turning it changes nothing. Its turns come as `REL_X` alone, one count
+      a frame in both directions, 6-7 counts to a careful half-turn and 35-40 a second on a quick spin; three counts make a
+      step (`rotary_per_step`) and clockwise is negative `REL_X`, turned to be up (`rotary_invert`) - measured 2026-12-08 with
+      `HASSMIC_KNOB_TRACE=1`, which logs every frame the driver hands the reader (a background `getevent` does not outlive adb's
+      session there), and replayed by `make unit-rotary`'s third run. A frame is held to two steps because the driver sets
+      `linux,rollover` (its last position arrives as one huge delta); no such frame came in the eight revolutions turned. Its
+      press (`BTN_LEFT`, in its capability list, `linux,button` in the tree) reports nothing at all on a unit, so nothing is
+      asked of it. The ring of LEDs inside the knob is already the level indicator: `volume_led()` asks for `volume_step-NN`
+      and `ledcontroller` draws it there.  Its `gpio-keys` device has exactly one key, code
+      0x8a = KEY_HELP, which is why the action button works here as on the other models.  Later: `eth0` (real hardware; the
+      Wi-Fi switch speaks wlan0 only).
 - [x] Echo Input (`cupcake`, 2026-10-28; `docs/re-cupcake.md`), worked out from the firmware (NS6575/8338), installed
       and running on one Echo Input (2026-10-29).  donut's platform
       (MT8516, arm64 kernel 4.4.22+, A/B, `/sepolicy` on system, kamakiri + TWRP in swdl) with checkers' software

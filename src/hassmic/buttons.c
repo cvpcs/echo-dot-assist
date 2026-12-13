@@ -319,12 +319,106 @@ static void grab(const struct input *in)
     else fprintf(stderr, "buttons: %s grabbed: its keys reach nothing else\n", in->dev);
 }
 
+/* A rotary volume knob (board.rotary): the kernel counts its pulses and reports them as REL_* deltas.  On the Echo Link
+ * Amp Amazon's InputReader opens that device but no key layout of the image maps it (nothing in /system/usr/keylayout is
+ * named for volumectrl@0), so on stock the knob changes nothing; here a turn becomes the very steps the volume keys make
+ * (handler.volume, which is main.c's on_volume: 10 %, the tone, Home Assistant told).
+ *
+ * Deltas are coalesced per frame (SYN_REPORT), and the knob is endless: no clicks, no end stops, so there is no position to
+ * read - only pulses, of which board.rotary_per_step makes one step, and what is left over under a step waits for the next
+ * pulses so that slow turning is not lost.  A single frame is held to two steps' worth of pulses: that still carries a
+ * spinning hand (one fills frames back to back), and it keeps the driver's rollover - the tree sets linux,rollover, so when
+ * its own position counter runs out the last delta is huge - from becoming a hundred steps.
+ *
+ * Which axis carries the turns is learned from the device: the Amp declares REL_X and REL_Y both (its tree names the
+ * axis "volumectrl", which mainline's rotary-encoder maps to neither), so the first one to move is taken as the knob's
+ * and named in the log. */
+/* HASSMIC_KNOB_TRACE=1 logs every frame the driver hands the reader below: how many pulses a comfortable turn carries,
+ * which way clockwise turns and what its press reports are all read off such a trace.  A background `getevent` is no good
+ * for that on the Amp - it dies when adb's session closes - while these lines land in the daemon's log
+ * (/data/local/hassmic/boot.log) whoever started the daemon was.  Read that way on 2026-12-08, which filled in what an Amp
+ * does: `REL_X` only, one count a frame both ways, 6-7 counts to a careful half-turn, clockwise negative and its press
+ * silent (docs/re-kyanite.md). */
+
+static int knob_trace(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *t = getenv("HASSMIC_KNOB_TRACE"); on = t && strcmp(t, "0"); }
+    return on;
+}
+
+static long long knob_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+#define ROTARY_FRAME_MAX(per) ((per) * 2)
+
+static void *rotary_reader(void *arg)
+{
+    const struct input *in = arg; int fd = in->fd;
+    struct input_event ev;
+    int per = board.rotary_per_step > 0 ? board.rotary_per_step : 1, invert = board.rotary_invert, axis = -1, key_told = 0;
+    long acc = 0;
+    const char *tune = getenv("HASSMIC_ROTARY");      /* "<pulses a step>[:<inverted>]": tuned on the unit as its knob is measured */
+    if (tune) { int iv; if (sscanf(tune, "%d:%d", &per, &iv) == 2) invert = iv; else sscanf(tune, "%d", &per); }
+    if (per < 1) per = 1;
+    grab(in);                                         /* no key of ours can be down here: only REL_*, so this never waits */
+    /* nothing is claimed about which way a hand turns: an inverted board means its counts come in the other sense than the
+     * driver's positive one, which on the Amp is what makes clockwise raise it (clockwise reports negative REL_X there) */
+    fprintf(stderr, "knob: %s, %d pulse%s a step%s\n", in->dev, per, per == 1 ? "" : "s", invert ? ", its counts turned" : "");
+    while (read(fd, &ev, sizeof ev) == sizeof ev) {
+        if (ev.type == EV_REL && (ev.code == REL_X || ev.code == REL_Y || ev.code == REL_WHEEL) && ev.value) {
+            if (axis < 0) {
+                axis = ev.code;
+                fprintf(stderr, "knob: its turns come as %s\n", ev.code == REL_X ? "REL_X" : ev.code == REL_Y ? "REL_Y" : "REL_WHEEL");
+            }
+            if (knob_trace())
+                fprintf(stderr, "knob %lld: %s %+d%s\n", knob_now_ms(),
+                        ev.code == REL_X ? "REL_X" : ev.code == REL_Y ? "REL_Y" : "REL_WHEEL", ev.value,
+                        ev.code != axis ? " (another axis: not the knob's)" : "");
+            if (ev.code != axis) continue;
+            long d = invert ? -(long)ev.value : (long)ev.value;
+            long cap = ROTARY_FRAME_MAX(per);
+            if (d > cap) { d = cap; key_told = 0; }               /* a spinning hand, or the driver's rollover */
+            else if (d < -cap) { d = -cap; key_told = 0; }
+            acc += d;
+        } else if (ev.type == EV_KEY) {
+            if (knob_trace()) fprintf(stderr, "knob %lld: key %d = %d\n", knob_now_ms(), ev.code, ev.value);
+            if (ev.value == 1 && !key_told) { key_told = 1; fprintf(stderr, "knob: pressed too (code %d), which nothing does with yet\n", ev.code); }
+        } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+            long n = acc / per;                                   /* whole steps this frame's pulses add up to */
+            if (n > 3) n = 3; else if (n < -3) n = -3;            /* the ring's animation and its tone cannot show more a frame */
+            long left = acc - n * per;                            /* what does not make a step yet: waits for the next pulses */
+            if (knob_trace() && (n || left)) fprintf(stderr, "knob %lld: %+ld step%s, %ld pulse%s left over\n",
+                                                     knob_now_ms(), n, n == 1 || n == -1 ? "" : "s", left, left == 1 ? "" : "s");
+            for (long i = 0; i < n && handler.volume; i++) handler.volume(1);
+            for (long i = 0; i > n && handler.volume; i--) handler.volume(-1);
+            acc = left;
+        }
+    }
+    fprintf(stderr, "buttons: knob reader stopped\n");
+    return NULL;
+}
+
+static struct input rotary;
+
 int buttons_start(const char *device, const struct button_handler *h)
 {
     pthread_t t; int pfd, f2;
     const char *times = getenv("HASSMIC_HOLD_TIMES");
     handler = *h;
     if (times) sscanf(times, "%d %d", &HOLD_WARN_MS, &HOLD_RESET_MS);
+    /* the knob of its own first: a board can have one without any keypad (kyanite has no keys at all), and the keypad
+     * below is what this function's answer is about */
+    if (board.rotary) {
+        int rfd = open_input(board.rotary);
+        if (rfd < 0) fprintf(stderr, "buttons: %s not available, the volume knob does nothing\n", board.rotary);
+        else if (rotary = (struct input){ rfd, board.rotary }, pthread_create(&t, NULL, rotary_reader, &rotary)) close(rfd);
+        else pthread_detach(t);
+    }
     int f1 = open_input(device);
     if (f1 < 0) return -1;
     keypads[0] = (struct input){ f1, device };

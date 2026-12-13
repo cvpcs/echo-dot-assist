@@ -1,0 +1,14 @@
+T opus_encoder_create
+T opus_encoder_ctl
+T opus_decoder_create
+T _end
+T __aeabi_idiv0
+T __aeabi_idiv
+T _edata
+T opus_decode
+T __bss_start
+T opus_encoder_destroy
+T __aeabi_idivmod
+T opus_decoder_destroy
+T opus_encode
+T main
