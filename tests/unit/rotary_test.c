@@ -26,9 +26,11 @@
 
 const struct board board = { .rotary = TEST_ROTARY, .rotary_per_step = 4 };      /* no grab_keys: a FIFO has nothing to grab */
 
-static atomic_int ups, downs, fails, fd;
+static atomic_int ups, downs, fails, fd, ptold;
 
-static void on_volume(int d) { if (d > 0) ups++; else downs++; }
+/* A board without rotary_points is asked for the keys' step (points 0); one whose control is a knob is asked for a point
+   of the volume per turn, which main.c takes silently and tells Home Assistant once the hand pauses. */
+static void on_volume(int d, int points) { if (points) ptold++; if (d > 0) ups++; else downs++; }
 static void check(int ok, const char *what) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); if (!ok) fails++; }
 static void settle(void) { usleep(80000); }        /* the reader is waiting in read(): a pause is all it needs */
 
@@ -77,17 +79,20 @@ int main(int argc, char **argv)
         ev(EV_KEY, BTN_LEFT, 1); ev(EV_SYN, SYN_REPORT, 0); settle();
         ev(EV_KEY, BTN_LEFT, 0); ev(EV_SYN, SYN_REPORT, 0); settle();
         check(ups == 4 && downs == 3, "the press of the knob is no volume step");
-    } else if (!strcmp(tune, "3:1")) {
+        check(ptold == 0, "a board without rotary_points is asked for steps, never for points");
+    } else if (!strcmp(tune, "1:1:1")) {
         /* The Echo Link Amp's own numbers (devices/kyanite/board.c), replayed as its trace wrote them: one count per frame,
-         * a careful half-turn 6-7 counts, clockwise negative REL_X - and inverted, so clockwise is up. */
+         * a careful half-turn 6-7 counts, clockwise negative REL_X - inverted so clockwise is up, and every count one
+         * percentage point of the volume (board.rotary_points): the feel of a Hi-Fi dial, silent under the hand. */
         for (int i = 0; i < 7; i++) frame(REL_X, -1); settle();
-        check(ups == 2 && downs == 0, "a unit's careful half-turn (7 counts) is two steps up");
+        check(ups == 7 && downs == 0, "a unit's careful half-turn (7 counts) is seven points up");
         for (int i = 0; i < 7; i++) frame(REL_X, -1); settle();
-        check(ups == 4, "the next half-turn is two more, and a count is left waiting for the ones after it");
+        check(ups == 14, "the next half-turn is seven more, with nothing left waiting: one count is one point");
         for (int i = 0; i < 8; i++) frame(REL_X, 1); settle();       /* its quick spin back: 35-40 counts a second */
-        check(downs == 2 && ups == 4, "a quick spin the other way is two steps down at once");
-        for (int i = 0; i < 5; i++) frame(REL_X, -1); settle();
-        check(ups == 5 && downs == 2, "five counts more make one step: nothing on the knob is lost between steps");
+        check(downs == 8 && ups == 14, "a quick spin the other way is eight points down");
+        frame(REL_X, -200); settle();
+        check(ups == 16, "the counter's rollover (one huge delta) stays two points, not a hundred");
+        check(ptold == ups + downs, "every one of them was a turn of a knob, not a press of a key");
     } else {
         frame(REL_Y, 6); settle();
         check(downs == 1 && ups == 0, "inverted and six pulses a step: REL_Y's turn clockwise goes down");

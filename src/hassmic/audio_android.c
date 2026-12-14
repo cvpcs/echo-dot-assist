@@ -494,7 +494,10 @@ static struct pstream voice = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHRE
                       earcon = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER },
                       voip = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .gain = &call_q16 },
                       bt = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .gain = &music_q16 },
-                      plug = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .gain = &music_q16 };
+                      plug = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .gain = &music_q16 },
+                      /* the line-level input played through this Echo's own speakers (linemon.c): the music stream and its
+                         gain, so a reply, a sound or a ringing timer turned down at the music's level turns it down too */
+                      line = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .gain = &music_q16 };
 
 /* --- volume: Android's own, the music stream's index (0..its maximum, 30 on the Show), set through IAudioService with
  * the firmware's service tool as the front end is reached (afe_parcel.c): setStreamVolume(stream, index, flags,
@@ -1025,6 +1028,16 @@ int       plug_open(unsigned rate, unsigned channels) { return s_open(&plug, rat
 int       plug_write(const void *data, size_t len) { return s_write(&plug, data, len); }
 long long plug_queued_us(void) { return s_queued_us(&plug); }
 void      plug_close(void) { s_close(&plug, 0); }
+
+/* The line-level input of the Echo Link Amp played through this Echo's own output, so whatever is wired to the jack is heard
+ * in the room (linemon.c; board.line_source).  A player of its own on the music stream, like the phone's and a plugin's:
+ * separate players are what let it keep running while Home Assistant says something over on the voice stream, and sharing
+ * music_q16 is what makes it follow this Echo's volume and duck under a reply (audio.h).  New here and untried on a unit -
+ * dumpsys media.audio_flinger will show whether the mixer takes a fourth client of ours. */
+int       line_open(unsigned rate, unsigned channels) { return s_open(&line, rate, channels, SL_ANDROID_STREAM_MEDIA); }
+int       line_write(const void *data, size_t len) { return s_write(&line, data, len); }
+long long line_queued_us(void) { return s_queued_us(&line); }
+void      line_close(void) { s_close(&line, 0); }
 
 /* --- a call as stock's calls have it (2026-11-26, static: docs/re-checkers.md "Calls").  The calling app of every
  * Android Echo (com.amazon.comms.multimodaltachyonarm, headlesstachyon on the Echo Input: AudioController, WebRTC's

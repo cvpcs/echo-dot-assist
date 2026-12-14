@@ -400,7 +400,9 @@ AUDIO := $(if $(filter %audio_android.c,$(AUDIO)),$(AUDIO) src/hassmic/linecap.c
 # Line In as something the network can play (linesrc.h): on a model whose backend records a line input, it streams what
 # that recorder gives (linecap.c's raw tap came in just above); every other build takes the PC stand-in, so a source
 # session can be tested without an Amp (tests/fake_ma_source.py).  The host targets name the file they link outright.
-LINESRC := $(if $(filter %audio_android.c,$(AUDIO)),src/hassmic/linesrc_cap.c,src/hassmic/linesrc_file.c)
+# Beside it the monitor (linemon.c): what is on that jack played out through this Echo's own speakers, which needs nothing
+# but the input - so it rides along with whichever reader the build has, and starts only where one is actually there.
+LINESRC := $(if $(filter %audio_android.c,$(AUDIO)),src/hassmic/linesrc_cap.c,src/hassmic/linesrc_file.c) src/hassmic/linemon.c
 
 RNNOISE := $(addprefix src/third_party/rnnoise/,denoise.c rnn.c rnn_data.c pitch.c kiss_fft.c celt_lpc.c)
 
@@ -451,7 +453,7 @@ $(OUT)/hassmic: $(HASSMIC) $(BOARD) $(AUDIO) $(LINESRC) $(WAKE) $(SOUND) $(WHISP
 # An object per file in build/host/, which both PC builds share: one cc over all files compiled them one after the
 # other, 42 s each, while make -j had nothing else to run (CI's prepare job: 51 s; now about 15).  The same flags as
 # that one cc had, every file; each object waits for every header and the build id, as the one cc did
-HOST_PC := $(BOARD) src/hassmic/audio_file.c src/hassmic/linesrc_file.c src/hassmic/wake_none.c src/hassmic/sound_none.c src/hassmic/whisper_none.c
+HOST_PC := $(BOARD) src/hassmic/audio_file.c src/hassmic/linesrc_file.c src/hassmic/linemon.c src/hassmic/wake_none.c src/hassmic/sound_none.c src/hassmic/whisper_none.c
 host_obj = $(patsubst %.c,build/host/%.o,$(1))
 build/host/%.o: %.c $(HASSMIC_H) build/.device
 	@mkdir -p $(@D)
@@ -464,7 +466,7 @@ build/hassmic-host-screen: $(call host_obj,$(filter-out $(RING) $(SCREEN),$(HASS
 	cc $(filter %.o,$^) -o $@ build/libmbedtls-host.a -lpthread -lm -ldl -lopus -lz
 
 # ARM build with file audio but the device's wake word engine, for running under qemu-arm (tools/qrun.sh).
-$(OUT)/hassmic-qemu: $(HASSMIC) $(BOARD) src/hassmic/audio_file.c src/hassmic/linesrc_file.c $(WAKE) $(SOUND) $(WHISPER) $(HASSMIC_H) $(OUT)/libmbedtls.a $(call STOCK_LIBS,libpryon.so libopus.so libz.so)
+$(OUT)/hassmic-qemu: $(HASSMIC) $(BOARD) src/hassmic/audio_file.c src/hassmic/linesrc_file.c src/hassmic/linemon.c $(WAKE) $(SOUND) $(WHISPER) $(HASSMIC_H) $(OUT)/libmbedtls.a $(call STOCK_LIBS,libpryon.so libopus.so libz.so)
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(MBEDTLS_INC) -Isrc/hassmic $(filter %.c,$^) -o $@ $(LDFLAGS) $(OUT)/libmbedtls.a -lm -ldl $(call STOCK_LIBS,libpryon.so libopus.so libz.so)
 
@@ -519,7 +521,7 @@ host: $(HOST_TESTS) $(OUT)/hassmic-qemu
 # Building blocks of the Sendspin client, checked against reference implementations (aiohttp, python noiseprotocol).
 UNIT := $(MBEDTLS_INC) src/hassmic/hash.c src/hassmic/ws.c src/hassmic/tls.c src/hassmic/net.c src/hassmic/logread.c src/hassmic/noise.c src/third_party/monocypher.c build/libmbedtls-host.a
 # One target per test, so make -j unit runs them side by side (tests/run.py does: most of them wait or compile).
-UNIT_TESTS := hash http ws noise ble_crypto micgain micend wakeauto afemeta wordtail wakealign wifimotion wifirssi ultrasound ambtemp jack spkgain tz apcountry geo statefile ledq micdenoise earsup dha_jwt a2dp_codecs cvsd msbc scoaudio linecap \
+UNIT_TESTS := hash http ws noise ble_crypto micgain micend wakeauto afemeta wordtail wakealign wifimotion wifirssi ultrasound ambtemp jack spkgain tz apcountry geo statefile ledq micdenoise earsup dha_jwt a2dp_codecs cvsd msbc scoaudio linecap linemon \
 	sbc web_crypto web_tar web_soundpack web_matrix web_loudness ring_pack mww blueprint_dropin buttons buttons_privacy buttons_grab rotary afe_parcel lux ring_band ringlive ringviz sounds wifictl ringbar volcurve band_map setup_wipe setup_fixed firmware kiosk backlight alexaoff trial \
 	screen ui touch json pb uninstall_boot sysinstall_aligners resample mixsteer fork_release plugrun plugmsg hmplugin plugin_store plugin_broker plugin_index logread ha_names call dropin web_browse web_rows web_wall netio \
 	zb_crypto notice triage esphome_version
@@ -649,6 +651,12 @@ unit-micend:
 unit-linecap:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic -DLC_STALLS=2 -DLC_WAIT_MS=20 tests/unit/linecap_test.c src/hassmic/linecap.c -o build/linecap_test && build/linecap_test
+# what is on the jack out of this Echo's own speakers (linemon.c): which stream stands open when, with the satellite round it
+# stood in for - the mute, the owner's switch, a server that took the line elsewhere, an input that changed shape, an output
+# that will not have it (tests/unit/linemon_test.c)
+unit-linemon:
+	@mkdir -p build
+	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/linemon_test.c src/hassmic/linemon.c -lm -lpthread -o build/linemon_test && build/linemon_test
 unit-wakeauto:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/wakeauto_test.c src/hassmic/wakeauto.c -lm -o build/wakeauto_test && build/wakeauto_test
@@ -795,7 +803,7 @@ unit-rotary:
 	cc -O2 -Wall -Wextra -Isrc/hassmic -DTEST_ROTARY='"build/rotary_test.fifo"' \
 	  tests/unit/rotary_test.c src/hassmic/buttons.c -lpthread -o build/rotary_test \
 	  && build/rotary_test /dev/null && HASSMIC_ROTARY=6:1 build/rotary_test /dev/null \
-	  && HASSMIC_ROTARY=3:1 build/rotary_test /dev/null
+	  && HASSMIC_ROTARY=1:1:1 build/rotary_test /dev/null
 unit-afe_parcel:
 	@mkdir -p build
 	cc -O2 -Wall -Wextra -Isrc/hassmic tests/unit/afe_parcel_test.c src/hassmic/afe_parcel.c -o build/afe_parcel_test && build/afe_parcel_test

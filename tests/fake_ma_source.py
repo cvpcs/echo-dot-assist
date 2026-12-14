@@ -71,6 +71,17 @@ def write_line(path, secs=TONE_S):
     np.repeat(tone[:, None], CHS, axis=1).tofile(path)
 
 
+def size_of(path):
+    return os.path.getsize(path) if os.path.exists(path) else 0
+
+
+async def grew(path, secs=1.0):
+    """how many bytes this file gained in the next `secs`: whether something is being written to it at all"""
+    a = size_of(path)
+    await asyncio.sleep(secs)
+    return size_of(path) - a
+
+
 def server_of(loop):
     return SendspinServer(loop, Identity.generate(), "fake-ma", pairing_store=InMemoryServerPairingStore(),
                           allow_noncompliant_clients=False)
@@ -93,8 +104,9 @@ async def streamed(env, state):
     write_line(os.path.join(state, "line.raw"))
     open(os.path.join(state, "sendspin.unpaired"), "w").write("1")
     with open(os.path.join(state, "config"), "w") as c: c.write("line_in_source=on\n")
+    mon = os.path.join(state, "line-out.raw")            # this Echo's own speakers (linemon.c): the room's copy of the jack
     env = dict(env, HASSMIC_FAKE_LINE=os.path.join(state, "line.raw") + f":{RATE}:{CHS}", HASSMIC_FAKE_LINE_ONCE="1",
-               HASSMIC_MUSIC=os.path.join(state, "music.raw"))
+               HASSMIC_MUSIC=os.path.join(state, "music.raw"), HASSMIC_FAKE_LINE_OUT=mon)
     proc, log = echo(state, env)
     server = server_of(asyncio.get_running_loop())
     added = asyncio.Queue()
@@ -123,8 +135,16 @@ async def streamed(env, state):
               "reports the jack present while the record plays")
         check(await until(lambda: src.can_start, 8), "and will let the server ask for the audio")
 
+        # and the room hears it all the meanwhile: watching this Echo's own jack (line_in_monitor, linemon.c) is not the
+        # owner's leave-out to hand it to other rooms - two readers of one recorder, since Fire OS lets no second recorder
+        # be opened for this source at all (linecap.h)
+        check(await until(lambda: "line monitor:" in log(), 8), "this Echo plays the same jack through its own speakers beside it")
+        heard = await grew(mon, 1.0)
+        check(heard > RATE * CHS * 2 // 2, f"and audio is moving there too: {heard} bytes of it in a second")
+
         started = asyncio.Queue()
         client.add_event_listener(lambda _c, e: isinstance(e, SourceStreamStartedEvent) and started.put_nowait(e))
+        heard_at_start = size_of(mon)                      # the room's copy is asked to stand down with this request
         src.request_start()
         check(await until(lambda: "Line In asked for by the server" in log(), 8), "the start command reaches the line's thread")
         ev = await asyncio.wait_for(started.get(), 8)
@@ -134,6 +154,16 @@ async def streamed(env, state):
         check(await until(lambda: f"Line In out: {RATE} Hz, {CHS} channels, pcm" in log()), "and in its log too")
 
         await chunks(ev.handle, src, log, server)          # what arrives, chunk by chunk, then the server's stop
+
+        # one jack, one listener at a time: while a server was taking this audio out of the house, the room's own copy kept
+        # shut (linemon.c stands aside for sendspin_line_live), and it came back when the server let go
+        check("line monitor: quiet" in log(), "while that stream ran, this Echo's own speakers stood down")
+        gave = size_of(mon) - heard_at_start
+        check(gave < RATE * CHS // 2,                    # under a quarter of a second's bytes: 48000 of 192000 a second
+              f"...and nothing reached them meanwhile ({gave} bytes over the whole stream)")
+        check(await until(lambda: log().count("out through this Echo") >= 2, 8),
+              "the server let go: what is on the jack is heard in this room again")
+
         await quiet_line(src, seen, log)                   # the record runs out: the jack reads absent again
     finally:
         if proc.poll() is None: proc.kill()
@@ -201,7 +231,7 @@ async def not_offered(env, state):
     write_line(os.path.join(state, "line.raw"))
     open(os.path.join(state, "sendspin.unpaired"), "w").write("1")
     env = dict(env, HASSMIC_FAKE_LINE=os.path.join(state, "line.raw") + f":{RATE}:{CHS}",
-               HASSMIC_MUSIC=os.path.join(state, "music.raw"))
+               HASSMIC_MUSIC=os.path.join(state, "music.raw"), HASSMIC_FAKE_LINE_OUT=os.path.join(state, "line-out.raw"))
     proc, log = echo(state, env)
     server = server_of(asyncio.get_running_loop())
     added = asyncio.Queue()
@@ -213,6 +243,9 @@ async def not_offered(env, state):
         await server.trust_unpaired(client.client_id)
         await until(lambda: client.role("player@v1") is not None)
         check(client.role("source@v1") is None, f"approved, it plays but never streams: {role_ids(client)}")
+        # the room's own copy of the jack does not wait for that leave-out: whether what this Echo is plugged into is heard
+        # here is the owner's to decide on the Echo (line_in_monitor), and the two switches never speak to each other
+        check(await until(lambda: "line monitor:" in log(), 8), "and still it plays that jack through its own speakers")
     finally:
         proc.kill()
         await server.stop_server()

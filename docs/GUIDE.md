@@ -508,6 +508,13 @@ Beyond the README's two figures:
 - **Echo Show**: no action button. Both volume keys pressed together and let go within a second are it: a login on
   the settings page, debug access, setup from a phone, answering a Drop In. Held 2 s they pair Echos, as on a Dot, so
   there is no hold to reset a Show (see [Factory reset](#factory-reset)).
+- **Echo Link Amp**: no volume keys - its volume control is the knob on the front, next to the action button every Echo has. It
+  behaves like a Hi-Fi's: it is endless, one pulse of a turn moves the volume by one percent and nothing sounds while you turn
+  (a tone between every one of a hundred steps would be a doorbell rather than feedback), and Home Assistant, the log and the
+  saved setting are told once - about a quarter of a second after your hand pauses. Six or seven pulses make a careful
+  half-turn, so reaching either end takes several turns of it, which is what a knob like this is for; the volume itself glides
+  between them rather than stepping. The "Button" entity hears none of this: turns are not presses, so an automation cannot
+  react to a hand on the knob. Pressing it reports nothing on the units read so far and does nothing.
 - **Light ring in Home Assistant**: the light "Light ring" (colour, brightness, effects Pulse, Spin, Blink,
   Rainbow; "flash" blinks for 2 or 10 s) puts a colour on the ring from automations. The Echo's own lights always come
   first: while it listens, answers, has its microphones off, rings a timer or shows the volume, the colour waits and
@@ -1104,6 +1111,13 @@ Echo announces itself again after 100 s without Home Assistant, then less and le
   what lets a server start the record when the amplifier is switched on and stop it when it is off; a quiet passage between
   two tracks keeps playing, muting the Echo stops the stream, and an Echo that was never paired has to be approved for its
   input on purpose. Music Assistant 2.11 or newer is needed on the server side.
+- "Play Line In through these speakers" (the same models): on where there is a jack; what plays into it comes out of this Echo's
+  own output as well, at the Music volume and ducked under Home Assistant's replies, announcements, sounds and ringing timers
+  exactly the way Music Assistant is. It rides that level rather than being an entity of its own, so nothing new appears in Home
+  Assistant for it, and this Echo's own volume control turns it down with the music. While Music Assistant is taking that same
+  input out to other rooms, these speakers stand down and start again when the server lets go, so one record never sounds from two
+  places tens of milliseconds apart. Muting the Echo silences it; "Do not disturb" does not, since that switch was never meant to
+  keep a wire away from an amplifier.
 
 ### The encryption key
 

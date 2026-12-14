@@ -773,6 +773,13 @@ static struct session *src_sess;
 /* the jack is only worth streaming at all while someone asked for it and there is an input to stream */
 static int line_streaming_ok(void) { return atomic_load(&line_ok) && linesrc_present(); }
 
+/* 1 while this Echo's Line In audio is on its way out to a Sendspin server right now: the owner left it out to be streamed,
+ * a server asked for it, the stream is announced and its chunks are flowing (source_thread sets it where it decides).
+ * The room's own monitor of that same jack stands aside while this holds (linemon.h), which is what keeps a turntable from
+ * coming out of two sets of speakers at once - and what makes "off" mean off rather than "silent unless someone listens". */
+static atomic_int line_live;
+int sendspin_line_live(void) { return atomic_load(&line_live); }
+
 /* a chunk of uplink audio: type 12 (a source's audio chunk), its big-endian int64 stamp, then the pcm.  Uplink keeps the
  * nine-byte header (`>Bq`) that aiosendspin packs and reads back in either dialect - unlike its downlink to us, which in
  * spec 1.0 carries a send-ahead word as well (on_message above expects 13 bytes there). */
@@ -843,6 +850,7 @@ static void *source_thread(void *arg)
             /* Nothing to read, or no leave-it-out permission.  A stream we had announced is only closed here when the
              * switch itself went off: an input that goes away between reopens comes back with the same shape a moment
              * later, and telling the server about an end of stream that was never one would end someone's record. */
+            atomic_store(&line_live, 0);                    /* nothing of this jack is going out now */
             pthread_mutex_lock(&src_lock);
             if (open_s && !line_streaming_ok()) {
                 if (src_sess == open_s) { send_stream_end(open_s); atomic_store(&open_s->source_open, 0); atomic_store(&open_s->source_start, 0); }
@@ -864,7 +872,7 @@ static void *source_thread(void *arg)
 
         size_t room = want - held;                        /* chunks go out whole: never a trickle of whatever a poll caught */
         size_t dropped = 0;
-        size_t got = linesrc_read(pcm + held * (size_t)chs, room, &dropped);
+        size_t got = linesrc_read(LINESRC_SOURCE, pcm + held * (size_t)chs, room, &dropped);
         long long now = raw_us();
 
         /* What the jack sounds like: the level of what came, or silence when nothing came and none is waiting behind it.
@@ -877,7 +885,7 @@ static void *source_thread(void *arg)
             for (size_t i = 0, n = got * (size_t)chs; i < n; i++) acc += (int32_t)p[i] * p[i];
             double rms = sqrt((double)acc / (double)(got * (size_t)chs));
             db = rms > 1.0 ? 20.0 * log10(rms / 32768.0) : -120.0;
-        } else if (linesrc_waiting()) { usleep(5000); continue; }   /* between blocks of the same recording */
+        } else if (linesrc_waiting(LINESRC_SOURCE)) { usleep(5000); continue; }   /* between blocks of the same recording */
         held += got;
         int quiet = !got;                                 /* as much of this recording as there is goes out now */
         int cand_now = cand;
@@ -917,6 +925,7 @@ static void *source_thread(void *arg)
                     changed ? "the input changed shape" : !on ? "the server stopped asking, or this Echo was muted" : "switched off");
             open_s = NULL; open_rate = open_chs = 0;
         }
+        atomic_store(&line_live, on && open_s);         /* its audio is on the wire: this jack's own monitor stands aside (linemon.h) */
         if (!on || !s) {                                /* nobody wants this audio: what was staged goes with that */
             pthread_mutex_unlock(&src_lock); held = 0; usleep(quiet ? 20000 : 4000); continue;
         }
@@ -938,11 +947,11 @@ static void *source_thread(void *arg)
          * ago by our own clock, and the listener schedules on the server's.  A source cannot send audio ahead of when it
          * heard it - uplink has no send-ahead word in either dialect - so being current matters here as it never does to
          * a player: Music Assistant drops capture older than half a second rather than play it late. */
-        long long ago_us = (long long)(linesrc_waiting() + held) * 1000000 / rate;
+        long long ago_us = (long long)(linesrc_waiting(LINESRC_SOURCE) + held) * 1000000 / rate;
         if (ago_us > 500000 && now - late_said > 5000000) {   /* capture this old is audio a server would drop unread */
             late_said = now;
             fprintf(stderr, "sendspin: Line In %zu frames queued, %zu held: %.1f ms of it by the time it goes out\n",
-                    linesrc_waiting(), held, (double)ago_us / 1000);
+                    linesrc_waiting(LINESRC_SOURCE), held, (double)ago_us / 1000);
         }
         if (send_chunk(s, tf_server_time(now - ago_us), pcm, held * chs * sizeof(int16_t)) < 0) {
             open_s = NULL; open_rate = open_chs = 0;    /* the link is down: its own thread will say so once */

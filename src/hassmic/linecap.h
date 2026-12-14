@@ -49,21 +49,27 @@ int  line_rec_open(int source, unsigned rate, unsigned mask, unsigned frames);
 long line_rec_read(void *dst, size_t bytes);
 void line_rec_close(void);
 
-/* The line whole, before the mix-down, for whoever is not listening for a voice: a Sendspin source streaming what is
- * plugged into the jack (linesrc.h, sendspin.c).  The capture thread copies every block it reads out of the recorder into
- * a ring here; one other thread takes it at its own pace.  This is the recorder's own rate and channel count, so nothing
- * of the music is lost to the moving average above (whose -3 dB at 8 kHz would show on a record).
+/* The line whole, before the mix-down, for whoever is not listening for a voice.  The capture thread copies every block it
+ * reads out of the recorder into a ring here, and two can take it at their own pace (2026-12-14, kyanite):
+ *   LC_SRC  whoever streams the line out to the network (linesrc.h, sendspin.c)
+ *   LC_MON  whoever plays it through this Echo's own output (linemon.h), so a turntable is heard in this room as well
+ * This is the recorder's own rate and channel count, so nothing of the music is lost to the moving average above (whose
+ * -3 dB at 8 kHz would show on a record).
  *
- * A reader that falls behind gets the newest frames, not stale ones: when the ring fills, its oldest frames are dropped
- * and counted for linecap_raw_read()'s `dropped`.  What it drops is whole frames, so what a reader ever sees stays
+ * Every reader has its own place in the ring and none of them holds up the others: what no reader reached before the ring
+ * went around is gone, counted per reader in `dropped`.  That is deliberate rather than careless - Music Assistant throws
+ * capture older than some 500 ms away as backlog instead of playing it late, and a monitor that fell behind wants the note
+ * being struck now rather than a burst of stale audio - and it means a reader that was closed and comes back picks up with
+ * this moment instead of with everything it missed.  What is dropped is whole frames, so what a reader ever sees stays
  * channel-aligned.  The rate and count follow the input that is open now; a reopen on another source or rate empties the
  * ring, and whoever streams must announce the new format before its next byte (linecap.h's one-input-at-a-time rule). */
+enum { LC_SRC, LC_MON, LC_READERS };
 int    linecap_raw_rate(void);            /* Hz of what is open now, 0 when nothing is */
 int    linecap_raw_channels(void);        /* its channels (0 with no rate) */
-size_t linecap_raw_waiting(void);         /* frames of it that came and were not read yet */
+size_t linecap_raw_waiting(int who);      /* frames of it that came and this reader has not taken yet */
 /* Up to `frames` interleaved s16 frames, oldest first; how many were had (0: nothing yet).  `dropped` may be NULL; where
- * it is not, it gets the frames thrown away unread since this call's previous one. */
-size_t linecap_raw_read(int16_t *dst, size_t frames, size_t *dropped);
+ * it is not, it gets the frames thrown away unread since this reader's previous call. */
+size_t linecap_raw_read(int who, int16_t *dst, size_t frames, size_t *dropped);
 
 /* The mix-down on its own, so that a test can drive it with its own blocks: `frames` frames of `ch` channels at the rate
  * lc_down_reset() was given, into 16 kHz mono.  The rate must be a whole multiple of 16000; its r = rate / 16000 frames

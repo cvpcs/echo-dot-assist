@@ -7,7 +7,8 @@ and Identify on its one LED; Music Assistant playing through it was confirmed by
 from what a rooted Echo Link Amp reported on 2026-12-07 and from its own unpacked firmware (`NS6564`, since 2026-12-08):
 the device directory, the Line In capture backend (`src/hassmic/linecap.c`) and what the daemon does with a model that has
 no wake word engine are in the tree, they compile for ARM against this firmware, `make unit-linecap` covers the capture
-math and `make unit-rotary` its volume knob, CI builds the model. It is cupcake's *shape* (same HAL family, same layout),
+math, `make unit-rotary` its volume knob and `make unit-linemon` playing that input back out (the last of those three has
+not been heard through an amplifier yet), CI builds the model. It is cupcake's *shape* (same HAL family, same layout),
 not cupcake's builds: every library hash is its own, and
 [`docs/re-kyanite.md`](../../docs/re-kyanite.md) says which of that file's findings were checked in this build rather than
 carried over.
@@ -39,6 +40,19 @@ Two things make it its own port:
   audio: Line In: recording source 2998, 48000 Hz, 2 channels, mask 0xc
   ```
 
+- **What is on that jack can be heard in this room** (`linemon.c`, "Play Line In through these speakers", on here): what the
+  recorder reads goes back out of the Amp's own output at the Music volume, so Home Assistant's replies, its sounds and a
+  ringing timer duck it exactly as they duck Music Assistant, the knob turns it down with the music, and a muted Amp is silent.
+  Nothing new appears in Home Assistant for it - it rides the music gain, which is what does the ducking. It stands aside while
+  "Stream Line In to Music Assistant" is actually carrying that same audio to a server (one record from two places tens of
+  milliseconds apart is a flanger rather than stereo) and comes back when the server lets go. Both readers share one recorder -
+  Fire OS lets a second recorder start only beside the assistant's own sources
+  (`startInput_fosExt_allowMultipleInputStreams`, docs/re-checkers.md) and Line In is none of them, so `linecap.c` keeps a
+  position per reader (`LC_SRC`, `LC_MON`) and what a
+  slow reader missed is dropped - the monitor never plays capture more than 50 ms old. Checked without hardware by
+  `make unit-linemon` and beside Music Assistant's own library in `tests/fake_ma_source.py`; **not yet heard through an
+  amplifier**, which is the one thing a wired-up unit still has to say about it.
+
 - **Home Assistant's wake word is this model's default** (`board.no_wake_engine`): with nothing local to hear a word, the
   satellite waits for Home Assistant to start a run and then streams what the jack carries. The page can switch it to a
   microWakeWord model or a wake word plugin once one of them is here; "Amazon's engine" is refused with a word about why,
@@ -52,12 +66,17 @@ Two things make it its own port:
   the action button is `KEY_HELP` (its `gpio-keys` device has that one key). The **volume knob** works: its pulses come up
   as relative motion from a device Amazon never mapped, so nothing on stock turns the volume with it, and hassmic reads
   them itself (`board.rotary`, `buttons.c`). It is an **endless** encoder - no clicks, no end stops, either way forever - so
-  there is nothing absolute to read: its pulses are accumulated and every whole handful of them becomes one volume step.
-  Measured on a unit: three counts to a step (`board.rotary_per_step`) and clockwise up (`board.rotary_invert`), which is two
-  steps of ten percent to a careful half-turn; the ring of LEDs inside the knob fills with the level as it rises, since
-  `ledcontroller` draws our `volume_step-NN` patterns there. `HASSMIC_ROTARY="<pulses>:<inverted>"` tries other answers without
-  a rebuild and `HASSMIC_KNOB_TRACE=1` logs every frame the knob sends, for a unit whose knob feels different; pressing it
-  reports nothing on this one, so nothing is asked of it. Which of the Amp's sockets each output control feeds is
+  there is nothing absolute to read, only pulses. Measured on a unit: one count per frame in both directions, 6-7 counts to a
+  careful half-turn (about 13 to a revolution) and clockwise up (`board.rotary_invert`). It is used as a **Hi-Fi's dial**
+  (`board.rotary_points`): one pulse moves the level by one percent and makes no sound at all, and where the turn ended is told
+  to Home Assistant, the log and the flash once - a quarter of a second after the hand pauses. So a careful half-turn is 6-7 %
+  and the whole range some eight turns of the knob, which is the feel its owner asked for with speakers hanging off this
+  output; the smooth part is hassmic's own gain rather than Android's music index, which has only ~31 levels. A model with
+  volume **keys** keeps what it always had: decades of ten percent with the beep between them (`HASSMIC_ROTARY=3:1:0` on the Amp
+  puts that old reading back without a rebuild - its three fields are `<pulses>[:<inverted>[:<points>]]`). The ring of LEDs
+  inside the knob fills with the level as it rises, since `ledcontroller` draws our `volume_step-NN` patterns there, and
+  `HASSMIC_KNOB_TRACE=1` logs every frame the knob sends for a unit whose knob feels different; pressing it reports nothing on
+  this one, so nothing is asked of it. Which of the Amp's sockets each output control feeds is
   not written down anywhere in the image - `scripts/out-map.sh` finds that out by ear and puts every control back after.
 
 ## Unpack the firmware and build

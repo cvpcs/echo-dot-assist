@@ -58,6 +58,17 @@ int       bt_write(const void *data, size_t len);
 long long bt_queued_us(void);
 void      bt_close(void);
 
+/* A stream of its own beside them for what is on this Echo's own line-level input (linemon.c, the Echo Link Amp): the jack
+ * played out through the model's speakers so a record or a CD player wired to it can be heard in the room.  Same rules as
+ * the music stream - and the same gain: the Echo's volume turns this too, and a reply, a sound or a ringing timer ducked at
+ * the music's level ducks the line with it (docs/re-kyanite.md "Line In"), while Music Assistant's media slider rides the
+ * same number from the other side.  audio_mixer.c has one of the music type for it too, but no model with Amazon's mixer
+ * has a line input today, so that path waits for the day one does. */
+int       line_open(unsigned rate, unsigned channels);
+int       line_write(const void *data, size_t len);
+long long line_queued_us(void);
+void      line_close(void);
+
 /* Playing to a Bluetooth speaker (btout.c): btout.c serves the A2DP HAL's sockets (audio.a2dp.default.so, AOSP's
  * audio_a2dp_hw) in Fluoride's place; the backend moves what the Echo plays onto that HAL and back.  The Dots: the
  * mixer's LIPC property A2DPSourceConnect; Android: AudioPolicy's connection state of an A2DP device.

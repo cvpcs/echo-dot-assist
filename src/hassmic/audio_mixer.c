@@ -104,7 +104,8 @@ void play_close(int drain)
  * see, an output that drains at a rate of its own or stalls, shows there. */
 struct stream { MixerHandle h; unsigned bps; long long t0, written; atomic_int *gain; float g; int steer; struct mixsteer ms; const char *name; };   /* g: the glide's now */
 static struct stream music = { .gain = &music_q16, .steer = 1, .name = "music" }, bt = { .gain = &music_q16, .steer = 1, .name = "Bluetooth speaker" },
-                     voip = { .gain = &call_q16, .name = "Voip" }, plug = { .gain = &music_q16, .steer = 1, .name = "plugin music" };
+                     voip = { .gain = &call_q16, .name = "Voip" }, plug = { .gain = &music_q16, .steer = 1, .name = "plugin music" },
+                     line = { .gain = &music_q16, .name = "Line In" };   /* linemon.c: no sync model to steer, it plays what the jack hears */
 
 static long long raw_us(void)
 {
@@ -180,6 +181,13 @@ void      plug_close(void) { s_close(&plug); }
 long long bt_queued_us(void) { return s_queued_us(&bt); }
 int       bt_write(const void *data, size_t len) { return s_write(&bt, data, len); }
 void      bt_close(void) { s_close(&bt); }
+/* What is on a line-level input played through the Echo's own speakers (linemon.c): a fourth stream of the music type, so it
+ * follows MainVolume and ducks under a reply like everything else there.  No model with Amazon's mixer has a line input
+ * today (only the Echo Link Amp does, on the Android backend), so this is here for the day one does and untried until then. */
+int       line_open(unsigned rate, unsigned channels) { return s_open(&line, rate, channels, MIXER_PLAY_MUSIC); }
+long long line_queued_us(void) { return s_queued_us(&line); }
+int       line_write(const void *data, size_t len) { return s_write(&line, data, len); }
+void      line_close(void) { s_close(&line); }
 int       voip_open(unsigned rate, unsigned channels) { return s_open(&voip, rate, channels, MIXER_PLAY_VOIP); }
 long long voip_queued_us(void) { return s_queued_us(&voip); }
 int       voip_write(const void *data, size_t len) { return s_write(&voip, data, len); }

@@ -15,20 +15,21 @@ const struct board board = {
        key, which is what gpio-keys.kl calls BUTTON_MODE).  The Amp has no mute switch - there is no microphone to mute.
        Its volume control is a rotary encoder: getevent -p /dev/input/event3 ("volumectrl@0") reports REL_X, REL_Y and
        BTN_LEFT for its press, and nothing in /system/usr/keylayout names that device (Amazon's InputReader opens it and
-       maps no codes), so on stock the knob changes nothing at all.  buttons.c takes its pulses as volume steps.  It is an
-       endless encoder - no clicks, no end stops - so only deltas mean anything: how many pulses a comfortable turn carries,
-       which way clockwise turns and what a press should do are being measured on a unit (docs/re-kyanite.md "Volume knob",
-       HASSMIC_KNOB_TRACE=1 writes every frame to the log); until they are known a pulse is a step, tuned with
-       HASSMIC_ROTARY. */
+       maps no codes), so on stock the knob changes nothing at all.  buttons.c takes its pulses for it.  It is an endless
+       encoder - no clicks, no end stops - so only deltas mean anything; how many pulses a comfortable turn carries and which
+       way clockwise turns were measured on a unit 2026-12-08 (docs/re-kyanite.md "Volume knob", HASSMIC_KNOB_TRACE=1 writes
+       every frame to the log). */
     .keypad = "name:gpio-keys",                                       /* by name, as gpio-keys.kl has it; the Amp's event5 */
     .grab_keys = 1,                                                   /* Android's framework runs and would act on keys too */
     .rotary = "name:volumectrl@0",                                    /* the kernel's rotary-encoder for the front knob */
-    .rotary_per_step = 3,                                             /* measured on a unit 2026-12-08 (HASSMIC_KNOB_TRACE): the driver
-                                                                        reports one count per frame in both directions, a careful half-turn
-                                                                        carries 6-7 counts and a fast spin 35-40 a second - three to a step
-                                                                        means two steps of ten percent to a careful half-turn and some five
-                                                                        turns across the range, which is the feel of an amp's knob; at one
-                                                                        count a step (the first guess) one quick spin jumped it 80 % */
+    .rotary_per_step = 1,                                             /* one pulse makes one percentage point now (rotary_points below), so the
+                                                                       driver's one count per frame is one point; a runaway driver or the
+                                                                       rollover its tree sets is still held to two steps a frame (buttons.c) */
+    .rotary_points = 1,                                               /* the feel of a Hi-Fi dial instead of ten percent with a tone between every
+                                                                       step (main.c on_volume): measured on this unit, one count per frame both
+                                                                       ways, 6-7 counts to a careful half-turn and 35-40 a second to a fast spin,
+                                                                       so a careful half-turn is now 6-7 % and the whole range some eight turns of
+                                                                       the knob */
     .rotary_invert = 1,                                               /* clockwise came as negative REL_X and turned the volume down, so
                                                                         the rotor ring (ledcontroller's volume_step-NN, which follows the
                                                                         level) emptied as the hand turned up: inverted, clockwise fills it */

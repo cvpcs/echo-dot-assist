@@ -82,6 +82,7 @@
 #include "plugin_index.h"
 #include "plugin_store.h"
 #include "sendspin.h"
+#include "linemon.h"
 #include "sounds.h"
 #include "sound.h"
 #include "whisper.h"
@@ -3809,6 +3810,13 @@ static int speaker_mode;                     /* under lock: SPEAKER_* */
 static int echo_own_volume;                  /* under lock: the Echo's volume, set aside while speaker_mode */
 
 static void volume_led(int v, int assistant);
+
+/* Where a key's press or a knob's turn ended, for the log, Home Assistant and Music Assistant (level_step, core_set_volume) */
+static void volume_told(int k);                                       /* k < 0: the volume itself, else that kind's own level */
+#define VOL_KNOB_SETTLE_MS 250                                        /* a knob's points come 35 to a second (kyanite, docs/re-kyanite.md) */
+static _Atomic long long knob_tell_at;                                /* when the turn ended is owed its one report (mono_ms), 0: nothing pending */
+static int knob_kind;                                                 /* what that report is about (-1: the volume itself); core_lock held */
+
 static int clamp100(int v) { return v < 0 ? 0 : v > 100 ? 100 : v; }
 static int clamp_offset(int v) { return v < -VOL_OFFSET_MAX ? -VOL_OFFSET_MAX : v > VOL_OFFSET_MAX ? VOL_OFFSET_MAX : v; }
 
@@ -3984,16 +3992,35 @@ void core_speaker_volume(int pct)
     if (vol_split && loudest() != pct) fprintf(stderr, "volume: the speaker back at %d, the loudest\n", loudest());
 }
 
-/* lock held: a kind's own volume from the keys, a step as the main one's; the ring shows it (replies in cyan) */
-static void level_step(int k, int dir)
+/* lock held: where a step of the keys or of the knob ended, said to everyone but this Echo's own hardware, which was turned
+ * as it happened.  A key says it at once; a knob waits for its hand to pause (knob_tell_at), since its points come faster than
+ * anyone can read them and each one would print a line in boot.log, send Home Assistant a state and write the flash. */
+static void volume_told(int k)
 {
-    static const char *const what[VOL_KINDS] = { "assistant", "sounds", "timers", "calls" };
-    int v = kinds[k].level = clamp100((kinds[k].level + 5) / 10 * 10 + dir * 10);
+    if (k >= 0) {                                     /* that kind's own volume (separate volumes): state/config holds it */
+        static const char *const what[VOL_KINDS] = { "assistant", "sounds", "timers", "calls" };
+        fprintf(stderr, "volume: %s %d\n", what[k], kinds[k].level);
+        settings_save();
+        core_settings_changed();                      /* every kind's number went to Home Assistant with it */
+    } else {
+        fprintf(stderr, "volume: %d\n", volume);
+        if (connected && proto->volume_changed) proto->volume_changed(volume);
+        music_volume_changed(volume);                 /* Music Assistant's slider follows this Echo's own volume */
+    }
+}
+
+/* lock held: a kind's own volume from the keys or the knob.  Keys move by decades as they always did; where the model's volume
+ * control is a knob (board.rotary_points) one percentage point at a time, which is what makes it feel like a Hi-Fi dial.
+ * The ring shows it either way (replies in cyan). */
+static void level_step(int k, int dir, int points)
+{
+    kinds[k].level = clamp100(points ? kinds[k].level + dir          /* one point of the range's hundred (docs/re-kyanite.md: a
+                                                                       careful half-turn of this knob carries 6-7 of them) */
+                                     : (kinds[k].level + 5) / 10 * 10 + dir * 10);
     mix_apply();
-    volume_led(v, k == VOL_ASSISTANT);
-    fprintf(stderr, "volume: %s %d\n", what[k], v);
-    settings_save();
-    core_settings_changed();
+    volume_led(kinds[k].level, k == VOL_ASSISTANT);
+    if (!atomic_load(&knob_tell_at)) volume_told(k);                          /* a key: said and saved at once */
+    else atomic_store(&knob_tell_at, mono_ms() + VOL_KNOB_SETTLE_MS);         /* the knob still turning: once it stops */
 }
 
 /* Playing to a Bluetooth speaker (a2dp.c, btout.c) it has a volume of its own: what the buttons and Home Assistant move
@@ -4080,9 +4107,8 @@ void core_set_volume(int v)
     if (!stream_owns_volume() && speaker_mode == SPEAKER_NONE) music_volume_keep();
     mix_apply();
     volume_led(volume, 0);
-    fprintf(stderr, "volume: %d\n", volume);
-    if (connected && proto->volume_changed) proto->volume_changed(volume);
-    music_volume_changed(volume);
+    if (!atomic_load(&knob_tell_at)) volume_told(-1);                         /* a key, Home Assistant, the page: said at once */
+    else atomic_store(&knob_tell_at, mono_ms() + VOL_KNOB_SETTLE_MS);         /* a knob still turning: once it stops (volume_led_thread) */
 }
 
 /* Speaker equalizer: the mixer's own user EQ (libasp "ASP/UserEq"), which stock set from the Alexa app through PuffinApp.
@@ -4343,7 +4369,13 @@ static void fake_speaker(void)
     fclose(f);
 }
 
-static void on_volume(int dir)
+/* A volume control turned: keys on most models, the knob of the Echo Link Amp (buttons.c).  Keys move by decades and ring, as
+ * they always did.  A model whose control is a knob (board.rotary_points) moves the volume by one percentage point and says
+ * nothing at all - its owner runs speakers off this output, asked for the feel of a Hi-Fi dial rather than ten jumps, and a
+ * tone between every one of a hundred steps is not feedback but a doorbell.  The smooth part is not Android's index, which has 31
+ * levels at most (audio_android.c): with "Even volume steps" on as it is by default, the point lands in our own PCM through
+ * mix_gain()'s fine gain, and that s_write() glides from one value to the next. */
+static void on_volume(int dir, int points)
 {
     if (!use_volume) return;
     pthread_mutex_lock(&core_lock);
@@ -4351,8 +4383,14 @@ static void on_volume(int dir)
      * the music; one that follows the music moves with it */
     int k = !vol_split ? -1 : atomic_load(&in_call) ? VOL_CALLS : atomic_load(&tts_on) && !tts_media ? VOL_ASSISTANT
           : atomic_load(&alarm_on) ? VOL_TIMERS : -1;
-    if (k >= 0 && !kinds[k].linked) level_step(k, dir);
-    else core_set_volume((core_volume() + 5) / 10 * 10 + dir * 10);
+    if (points) {                                   /* what the turn ended at is told once the hand pauses, not per point */
+        knob_kind = k;
+        atomic_store(&knob_tell_at, mono_ms() + VOL_KNOB_SETTLE_MS);
+    }
+    if (k >= 0 && !kinds[k].linked) level_step(k, dir, points);
+    else core_set_volume(points ? clamp100(core_volume() + dir)          /* a point of the knob's own */
+                                : (core_volume() + 5) / 10 * 10 + dir * 10);
+    if (points) { pthread_mutex_unlock(&core_lock); return; }            /* nothing to hear: a turn is its own feedback */
     int now = k >= 0 ? kind_volume(k) : core_volume();         /* linked: the music moved, the kind with it */
     /* at 0 the lowest step's, so a press is still heard where another kind keeps the speaker up (separate volumes;
      * above the loudest, scaled() leaves it at full) */
@@ -4373,6 +4411,10 @@ static void *volume_led_thread(void *arg)
             pthread_mutex_lock(&core_lock);
             if (atomic_load(&vol_clear_at) == at) { led("-u", vol_pat); vol_pat[0] = 0; atomic_store(&vol_clear_at, 0); }
             pthread_mutex_unlock(&core_lock);
+        }
+        at = atomic_load(&knob_tell_at);                /* a knob's turn gets one report, where the hand paused (on_volume) */
+        if (at && mono_ms() >= at && atomic_compare_exchange_strong(&knob_tell_at, &at, 0)) {
+            pthread_mutex_lock(&core_lock); volume_told(knob_kind); pthread_mutex_unlock(&core_lock);
         }
         at = atomic_load(&dnd_clear_at);                /* played out; unset it like the volume steps, so the next pulse starts clean */
         if (at && mono_ms() >= at && atomic_compare_exchange_strong(&dnd_clear_at, &at, 0)) {
@@ -4996,6 +5038,7 @@ int main(int argc, char **argv)
 
     a2dp_music_join();                                  /* first in the table: the button's order (core.h) */
     if (core_sendspin_port) sendspin_start(core_sendspin_port);
+    linemon_start();                /* what is on a Line In jack out of this Echo's own speakers, where it has one (linemon.c) */
     if (use_bt) a2dp_start(NULL);
     fake_source_start();                                /* (the tests' stand-in, HASSMIC_FAKE_SOURCE) */
     static const struct improv_hooks improv_hooks = { improv_attention, improv_authorized };

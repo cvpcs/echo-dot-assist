@@ -2,6 +2,25 @@
 
 What changed for people using the Echo, newest first. Details and measurements are in [PLAN.md](PLAN.md).
 
+## 2026-12-14 — The Amp's knob turns like a Hi-Fi's, and its input is heard in the room
+
+- **On an Echo Link Amp the volume knob is a dial now, not two buttons in disguise.** Every pulse of a turn moves the volume by
+  one percent instead of ten and makes no sound while you turn — a tone between every one of a hundred steps is not feedback but
+  a doorbell — and where the turn ended reaches Home Assistant, the log and the saved setting once, about a quarter of a second
+  after your hand pauses. This knob carries six or seven pulses to a careful half-turn, so the whole range is some eight turns of
+  it: slow enough to land where you meant, which is what its owner asked for with speakers hanging off that output. The smooth
+  part is ours rather than Android's, whose volume has only some thirty steps to offer; between them the audio glides. Models
+  with volume **keys** are untouched — ten percent a press, and the beep they always had. Pressing the Amp's knob still does
+  nothing: it reports no press at all on the units read so far.
+- **What plays into an Amp's Line In jack now comes out of its own speakers too.** "Play Line In through these speakers" (Music
+  page, on where there is a jack) is a wire from that input to this Echo's output at the Music volume: Home Assistant's replies,
+  announcements, sounds and ringing timers duck the record the way they duck Music Assistant, this Echo's volume turns it down
+  with the music, and a muted Amp goes quiet. Nothing new appears in Home Assistant for it, since it is only following the level
+  music already has. While Music Assistant is carrying that same input out to other rooms these speakers stand down, and start
+  again when the server lets go, so one record never sounds from two places tens of milliseconds apart. Checked without any
+  hardware — `make unit-linemon`, and beside Music Assistant's own library in `tests/run.py line-source` — and how it sounds
+  through a real amplifier is the one thing left to hear on a wired-up Amp.
+
 ## 2026-12-08 — Echo Link Amp: a port that hears through its Line In jack
 
 - **The Echo Link Amp (`kyanite`) has a device directory and a way to hear.** That model has no microphones and no wake

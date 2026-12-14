@@ -16,9 +16,15 @@
 static struct {
     char path[512];
     unsigned rate, channels;
-    FILE *f;
-    long long start_us, given, total;         /* when it started, frames handed out, frames in the file (0 unknown) */
+    long long total;                              /* frames in the file (0 unknown): the line's shape is one fact */
 } e;
+
+/* Each reader walks the file on its own, the way two takers of one recorder do on an Echo: what one has been handed is no
+   business of the other's, and each paces itself by the clock from the moment it first looked. */
+static struct {
+    FILE *f;
+    long long start_us, given;                     /* when this reader started, frames it has been handed */
+} r[LINESRC_READERS];
 
 static long long now_us(void)
 {
@@ -55,48 +61,51 @@ int linesrc_present(void)
 int linesrc_rate(void) { return linesrc_present() ? (int)e.rate : 0; }
 int linesrc_channels(void) { return linesrc_present() ? (int)e.channels : 0; }
 
-size_t linesrc_waiting(void)
+/* what this reader could be given now: as much as the clock says has been captured since it started, less what it was
+   already handed */
+static long long pending(int who)
 {
-    if (!linesrc_present() || !e.start_us) return 0;
-    long long cap = (now_us() - e.start_us) * (long long)e.rate / 1000000 - e.given;   /* "captured", not handed out */
-    if (once && e.total && cap > e.total - e.given) cap = e.total - e.given;           /* the record ended: nothing is pending */
-    return cap > 0 ? (size_t)cap : 0;
+    if (!linesrc_present() || !r[who].start_us) return 0;
+    long long cap = (now_us() - r[who].start_us) * (long long)e.rate / 1000000 - r[who].given;   /* "captured", not handed out */
+    if (once && e.total && cap > e.total - r[who].given) cap = e.total - r[who].given;           /* the record ended: nothing is pending */
+    return cap > 0 ? cap : 0;
 }
 
+size_t linesrc_waiting(int who) { return who < 0 || who >= LINESRC_READERS ? 0 : (size_t)pending(who); }
+
 /* the whole file's frames, so that "it ends" can be honoured (HASSMIC_FAKE_LINE_ONCE) */
-static long long file_frames(void)
+static long long file_frames(FILE *f)
 {
-    if (fseek(e.f, 0, SEEK_END)) return 0;
-    long long sz = ftell(e.f);
-    fseek(e.f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END)) return 0;
+    long long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
     return sz > 0 ? sz / ((long long)e.channels * (long long)sizeof(int16_t)) : 0;
 }
 
-size_t linesrc_read(int16_t *dst, size_t frames, size_t *dropped)
+size_t linesrc_read(int who, int16_t *dst, size_t frames, size_t *dropped)
 {
-    if (dropped) *dropped = 0;                      /* this input cannot be read late */
-    if (!linesrc_present() || !frames) return 0;
-    if (!e.f && !(e.f = fopen(e.path, "rb"))) return 0;
-    if (!e.total && (e.total = file_frames()) <= 0) return 0;         /* empty or unreadable: nothing on the line */
+    if (dropped) *dropped = 0;                      /* this input cannot be read late: nothing is thrown away */
+    if (!linesrc_present() || !frames || who < 0 || who >= LINESRC_READERS) return 0;
+    FILE *f = r[who].f;
+    if (!f && !(f = r[who].f = fopen(e.path, "rb"))) return 0;
+    if (!e.total && (e.total = file_frames(f)) <= 0) return 0;         /* empty or unreadable: nothing on the line */
 
-    long long us = now_us();
-    if (!e.start_us) e.start_us = us;
-    long long may = (us - e.start_us) * (long long)e.rate / 1000000 - e.given;   /* what has been "captured" by now */
-    if (once && may > e.total - e.given) may = e.total - e.given;                 /* a record that ran out stays out */
+    if (!r[who].start_us) r[who].start_us = now_us();
+    long long may = pending(who);                                     /* what has been "captured" by now */
     if (may <= 0) return 0;
     size_t n = frames < (size_t)may ? frames : (size_t)may;
 
     size_t got = 0;
     while (got < n) {
-        size_t r = fread(dst + got * e.channels, sizeof(int16_t), (n - got) * e.channels, e.f);
-        if (!r) {                                   /* the file ran out: the jack goes on with what comes next */
-            clearerr(e.f);
-            if (fseek(e.f, 0, SEEK_SET)) return got;
+        size_t rd = fread(dst + got * e.channels, sizeof(int16_t), (n - got) * e.channels, f);
+        if (!rd) {                                   /* the file ran out: the jack goes on with what comes next */
+            clearerr(f);
+            if (fseek(f, 0, SEEK_SET)) return got;
             continue;
         }
-        got += r / e.channels;
-        if (r % e.channels) fseek(e.f, -(long)(r % e.channels * sizeof(int16_t)), SEEK_CUR);
+        got += rd / e.channels;
+        if (rd % e.channels) fseek(f, -(long)(rd % e.channels * sizeof(int16_t)), SEEK_CUR);
     }
-    e.given += got;
+    r[who].given += got;
     return got;
 }

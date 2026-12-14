@@ -60,27 +60,43 @@ size_t lc_down_run(struct lc_down *d, const int16_t *in, size_t frames, int16_t 
  * /data-less memory.  A power of two so the indices need one AND each. */
 #define LC_RING 32768                            /* int16s */
 static int16_t lc_ring[LC_RING];
-static size_t lc_rp, lc_wp;                      /* sample positions: (wp - rp) / ch frames waiting */
-static size_t lc_dropped;                        /* frames thrown away since the reader last looked */
+static size_t lc_wp;                             /* where the next sample goes (always a whole number of frames in) */
+/* One place in the ring per reader (linecap.h): what one of them has not reached is no reason to hold another up, so a
+ * monitor that was closed for an hour costs only itself, and a source sender woken late loses only its own audio.  Each
+ * reader's `dropped` counts what it alone never took; nothing here ever waits for anybody. */
+static size_t lc_rp[LC_READERS], lc_dropped[LC_READERS];
+static int lc_started[LC_READERS];               /* a reader that never looked is given this moment, not all it slept through */
 static unsigned lc_ch, lc_rate;                  /* the shape of the ring's frames (0 channels: nothing open to tap) */
-/* A lock, not a lock-free single-producer ring: the producer is also the one that drops, so both sides would move the read
- * index.  It is held only across a memcpy of at most a chunk (a source sender asks for 25 ms at a time), never across a
- * wait, so the capture thread cannot be delayed by a reader that is not looking. */
+/* A lock rather than a lock-free ring: with several readers on one producer there is no single index to leave alone.  It is
+ * held only across a memcpy of at most a chunk (a source sender asks for 25 ms at a time, a monitor for one block's
+ * worth), never across a wait, so the capture thread cannot be delayed by a reader that is not looking. */
 static pthread_mutex_t lc_raw_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* the oldest sample still in the ring, at a frame start: everything before it was written over (lock held) */
+static size_t lc_oldest(void)
+{
+    if (lc_wp <= LC_RING) return 0;
+    size_t first = lc_wp - LC_RING;
+    return lc_ch ? first - first % lc_ch : first;
+}
+
+/* where this reader stands, and so what it can still be given (lock held, counted by nobody): a reader that has not
+ * looked yet starts at this moment, one that fell a whole ring behind starts where the readable audio starts */
+static size_t lc_from(int who)
+{
+    if (!lc_started[who]) return lc_wp;
+    size_t first = lc_oldest();
+    return lc_rp[who] > first ? lc_rp[who] : first;
+}
 
 /* the capture thread's side: n int16s of a block as it came (called with c.at open, before the mix-down) */
 static void lc_raw_write(const int16_t *in, size_t n)
 {
     if (!lc_ch || !n) return;
+    n -= n % lc_ch;                               /* half a frame is no one's audio, and it would misalign every reader */
+    if (!n) return;
     pthread_mutex_lock(&lc_raw_lock);
-    size_t free_n = LC_RING - (lc_wp - lc_rp);
-    if (n > free_n) {                            /* oldest frames out, whole frames only: the reader stays aligned */
-        size_t over = n - free_n;
-        size_t df = (over + lc_ch - 1) / lc_ch * lc_ch;
-        if (df > lc_wp - lc_rp) df = lc_wp - lc_rp;
-        lc_rp += df; lc_dropped += df / lc_ch;
-    }
-    for (size_t o = 0; o < n; ) {
+    for (size_t o = 0; o < n; ) {                 /* the newest bytes simply win whatever no reader reached yet */
         size_t tail = LC_RING - (lc_wp & (LC_RING - 1)), c_ = n - o < tail ? n - o : tail;
         memcpy(lc_ring + (lc_wp & (LC_RING - 1)), in + o, c_ * sizeof lc_ring[0]);
         lc_wp += c_; o += c_;
@@ -91,34 +107,40 @@ static void lc_raw_write(const int16_t *in, size_t n)
 static void lc_raw_reset(void)
 {
     pthread_mutex_lock(&lc_raw_lock);
-    lc_rp = lc_wp = 0; lc_dropped = 0;
+    lc_wp = 0;
+    for (int i = 0; i < LC_READERS; i++) { lc_rp[i] = 0; lc_dropped[i] = 0; lc_started[i] = 0; }
     pthread_mutex_unlock(&lc_raw_lock);
 }
 
 int linecap_raw_rate(void) { return lc_ch ? (int)lc_rate : 0; }
 int linecap_raw_channels(void) { return lc_ch; }
 
-size_t linecap_raw_waiting(void)
+size_t linecap_raw_waiting(int who)
 {
-    if (!lc_ch) return 0;
+    if (!lc_ch || who < 0 || who >= LC_READERS) return 0;
     pthread_mutex_lock(&lc_raw_lock);
-    size_t n = (lc_wp - lc_rp) / lc_ch;
+    size_t n = (lc_wp - lc_from(who)) / lc_ch;
     pthread_mutex_unlock(&lc_raw_lock);
     return n;
 }
 
-size_t linecap_raw_read(int16_t *dst, size_t frames, size_t *dropped)
+size_t linecap_raw_read(int who, int16_t *dst, size_t frames, size_t *dropped)
 {
-    if (!lc_ch || !frames) return 0;
+    if (!lc_ch || !frames || who < 0 || who >= LC_READERS) return 0;
     pthread_mutex_lock(&lc_raw_lock);
-    size_t have = (lc_wp - lc_rp) / lc_ch;
+    size_t from = lc_from(who);
+    if (lc_started[who] && lc_rp[who] < from)     /* the frames it never reached are gone: said once, then it picks up */
+        lc_dropped[who] += (from - lc_rp[who]) / lc_ch;
+    lc_started[who] = 1;
+    lc_rp[who] = from;
+    size_t have = (lc_wp - lc_rp[who]) / lc_ch;
     size_t n = frames < have ? frames : have;
     for (size_t o = 0, s = n * lc_ch; o < s; ) {
-        size_t tail = LC_RING - (lc_rp & (LC_RING - 1)), c_ = s - o < tail ? s - o : tail;
-        memcpy(dst + o, lc_ring + (lc_rp & (LC_RING - 1)), c_ * sizeof lc_ring[0]);
-        lc_rp += c_; o += c_;
+        size_t tail = LC_RING - (lc_rp[who] & (LC_RING - 1)), c_ = s - o < tail ? s - o : tail;
+        memcpy(dst + o, lc_ring + (lc_rp[who] & (LC_RING - 1)), c_ * sizeof lc_ring[0]);
+        lc_rp[who] += c_; o += c_;
     }
-    if (dropped) { *dropped = lc_dropped; lc_dropped = 0; }
+    if (dropped) { *dropped = lc_dropped[who]; lc_dropped[who] = 0; }
     pthread_mutex_unlock(&lc_raw_lock);
     return n;
 }

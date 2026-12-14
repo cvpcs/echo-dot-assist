@@ -22,7 +22,7 @@
 #define PRIVACY "build/buttons_grab.fifo.privacy"           /* board.privacy_input: a constant, so a fixed path */
 const struct board board = { .grab_keys = 1, .privacy_input = PRIVACY };
 static atomic_int ups, downs, events;
-static void on_volume(int d) { if (d > 0) ups++; else downs++; }
+static void on_volume(int d, int points) { (void)points; if (d > 0) ups++; else downs++; }   /* keys: never a knob's turn */
 static void on_mute(int m) { (void)m; }
 static void on_event(int button, int hold) { (void)button; (void)hold; events++; }
 

@@ -296,6 +296,32 @@ Run in this order. Each step says what it proves.
       `time.monotonic()` saw 9.7 s of "stale" capture that was nothing but NTP slewing - ask the server for its own clock
       (`hassmic`'s `raw_us()` is raw for the same reason). Left: a real Music Assistant (≥ 2.11, stable has none of this yet),
       and what the Amp's HAL does with the input while a second reader wants it.
+- [~] And that same jack heard in its own room (2026-12-11/14, `src/hassmic/linemon.c`, `audio.h`'s
+      `line_open/_write/_queued_us/_close`, `tests/unit/linemon_test.c`, `tests/fake_ma_source.py`): the Amp as the amp it is -
+      a line-level input out of this Echo's own speakers, with no server anywhere and nothing else switched on.  The owner's
+      "Play Line In through these speakers", on where the board has a jack; closed by the mute (a monitor that played on
+      through a mute would be a way of un-muting an Echo someone just silenced) and by do-not-disturb deliberately *not* - DND
+      never kept a signal wired into an amplifier from reaching it.  It stands aside while Sendspin is taking that same input
+      out of the house (`sendspin_line_live()`): one record from two sets of speakers tens of ms apart is a flanger, not
+      stereo, and it comes back when the server lets go.  Ducking is bought rather than built - the output is a fourth player
+      of our own on the media stream sharing the music's gain (`audio_android.c`'s `music_q16`), and every kind that ducks at
+      the music's level is already inside the number `mix_apply()` writes there, so replies, announcements, sounds, timers and
+      calls come down over the record with no new entity for Home Assistant to be told about.  One recorder, two readers: Fire
+      OS's policy lets a second recorder start only beside the assistant's own sources
+      (`startInput_fosExt_allowMultipleInputStreams`, docs/re-checkers.md) and line-in 2998 is none of them, so linecap's raw
+      tap now carries a position
+      per reader (`LC_SRC`, `LC_MON`); one that falls behind simply drops, since a monitor of live audio has no use for stale
+      samples - the thread sheds anything over 50 ms of backlog and primes where its backend asks.  The fine steps it rides are
+      ours, not Android's: that index has ~31 levels (audio_android.c), so a knob's points land in `mix_gain()`'s own gain,
+      which `s_write()` glides from one value to the next.  Checked without hardware by `make unit-linemon`: off plays nothing;
+      on opens at the input's own rate and channels; a live server closes it; so does the mute; an input that disappears and
+      comes back in another shape reopens; an output that refuses backs off instead of spinning; the monitor never reads as the
+      source's reader; ducking lowers the peak written and restores it.  `tests/fake_ma_source.py` now runs both readers over
+      one 8 s record: 191840 bytes to the room in a second beside 122 chunks to the server, nothing to the room while the
+      stream ran (7.7 kB across its 3 s, all of it at the edges), the room's copy starting again when the server let go - and
+      playing regardless while "Stream Line In to Music Assistant" is off, which is why they are two switches.
+      Left: an Amp with something wired to its jack - whether a fourth player on that output sounds like an amp should under a
+      hand on the knob (`music_latency_ms` has not been read for this line either), and whether the HAL minds four of them.
 - [~] Bluetooth proxy latency (issue #167, 2026-11-12/13): the Idasen desk stutters through a Dot 2, not through an ESP32
       proxy (the report). HA's `idasen_desk` (idasen-ha 3.0, idasen 0.14) moves by a loop: write the target with response
       (bleak 3 picks with-response when the characteristic has it), sleep 100 ms, GATT read of height and speed; the desk
@@ -4549,10 +4575,20 @@ Run in this order. Each step says what it proves.
       address, and what the tool is called there, when it lands.  The
       volume knob is decoded and tuned on a unit (`board.rotary`, `buttons.c`, docs/re-kyanite.md): Amazon's InputReader opens
       `volumectrl@0` but maps no code of it, so on stock turning it changes nothing. Its turns come as `REL_X` alone, one count
-      a frame in both directions, 6-7 counts to a careful half-turn and 35-40 a second on a quick spin; three counts make a
-      step (`rotary_per_step`) and clockwise is negative `REL_X`, turned to be up (`rotary_invert`) - measured 2026-12-08 with
+      a frame in both directions, 6-7 counts to a careful half-turn (about 13 to a revolution) and 35-40 a second on a quick
+      spin; clockwise is negative `REL_X`, turned to be up (`rotary_invert`) - measured 2026-12-08 with
       `HASSMIC_KNOB_TRACE=1`, which logs every frame the driver hands the reader (a background `getevent` does not outlive adb's
-      session there), and replayed by `make unit-rotary`'s third run. A frame is held to two steps because the driver sets
+      session there), and replayed by `make unit-rotary`'s third run. Tuned first as three counts to one 10 % step with the
+      keys' beep (`rotary_per_step` 3), it has been since 2026-12-11 what the Amp's owner asked for while running speakers off
+      this output: the feel of a Hi-Fi dial - one count one percentage point, no tone at all (a tone between every one of a
+      hundred steps is not feedback but a doorbell), and one report of where the turn ended instead of one per point
+      (`board.rotary_points`; main.c's `on_volume` holds `volume_told()` back to `VOL_KNOB_SETTLE_MS` - 250 ms after the hand
+      pauses - because every point would else print a line, send Home Assistant a state and write the flash; volume keys keep
+      the old path, decades with a beep). A careful half-turn is 6-7 % of the range at that and the whole range some eight turns
+      of the knob, which is what an endless encoder with ~13 counts to a revolution is for. The fine part is ours, Android's is
+      not: its music index has ~31 levels, so with "Even volume steps" on as it is by default the point lands in `mix_gain()`'s
+      own gain and `audio_android.c`'s `s_write()` glides from the last value to the next (resample.c's `gain_glide`), which is
+      also why a fast spin comes out smooth. A frame is held to two steps because the driver sets
       `linux,rollover` (its last position arrives as one huge delta); no such frame came in the eight revolutions turned. Its
       press (`BTN_LEFT`, in its capability list, `linux,button` in the tree) reports nothing at all on a unit, so nothing is
       asked of it. The ring of LEDs inside the knob is already the level indicator: `volume_led()` asks for `volume_step-NN`

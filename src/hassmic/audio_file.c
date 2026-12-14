@@ -118,7 +118,7 @@ void play_earcon_while(const short *pcm, size_t samples, unsigned rate, int (*go
  * Echo Show 5's (~350 ppm), for Sendspin's sync; HASSMIC_FAKE_MUSIC_BURST_MS of it vanish from the queue at once as it
  * starts and stay hidden: AudioTrack's buffer behind audio_android.c's slots (the Show 5's: ~137 ms). */
 struct stream { FILE *f; unsigned bps; long long t0, written; double speed; long long burst_us; float g; };   /* g: the gain now (gliding) */
-static struct stream music, bt, voip, plug;
+static struct stream music, bt, voip, plug, line;
 static long long raw_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts); return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000; }
 
 static int s_open(struct stream *s, const char *env, const char *def, unsigned rate, unsigned channels)
@@ -202,6 +202,12 @@ void      plug_close(void) { s_close(&plug); fprintf(stderr, "audio: plugin stre
 long long bt_queued_us(void) { return s_queued_us(&bt); }
 int       bt_write(const void *data, size_t len) { return s_write(&bt, data, len); }
 void      bt_close(void) { s_close(&bt); }
+/* What is on this Echo's own line-level input, played out through its speakers (linemon.c): into $HASSMIC_FAKE_LINE_OUT, so a
+ * test can see for itself that the monitor ran, went quiet while a server took the stream, and came back after it. */
+int       line_open(unsigned rate, unsigned channels) { fprintf(stderr, "audio: line monitor: %u Hz, %u ch\n", rate, channels); return s_open(&line, "HASSMIC_FAKE_LINE_OUT", "/tmp/hassmic_line.raw", rate, channels); }
+long long line_queued_us(void) { return s_queued_us(&line); }
+int       line_write(const void *data, size_t len) { return s_write(&line, data, len); }
+void      line_close(void) { s_close(&line); fprintf(stderr, "audio: line monitor closed\n"); }   /* (the tests see a stream's end) */
 int       voip_open(unsigned rate, unsigned channels) { return s_open(&voip, "HASSMIC_VOIP", "/tmp/hassmic_voip.raw", rate, channels); }
 long long voip_queued_us(void) { return s_queued_us(&voip); }
 /* $HASSMIC_VOIP_FAIL: while that file exists the Voip stream fails, as a mixer stream can (call.c drops micHfp then) */

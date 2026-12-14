@@ -216,7 +216,7 @@ static void *reader(void *arg)
                          now - (a > b ? a : b) >= SHORT_PRESS_MS && now - (a > b ? a : b) < COMBO_MS && handler.held) handler.held(a > b ? a : b);
                 if (vol_down[k] && !vol_told[k]) {
                     int held = now - vol_down[k] >= SHORT_PRESS_MS;     /* the hold's deadline had not run yet */
-                    if (!held && handler.volume) handler.volume(k ? -1 : 1);
+                    if (!held && handler.volume) handler.volume(k ? -1 : 1, 0);   /* a key: the decade's step and its tone */
                     if (handler.event) handler.event(BUTTON_VOLUME_UP + k, held);
                 }
                 vol_down[k] = 0; combo_done = 0;
@@ -321,14 +321,17 @@ static void grab(const struct input *in)
 
 /* A rotary volume knob (board.rotary): the kernel counts its pulses and reports them as REL_* deltas.  On the Echo Link
  * Amp Amazon's InputReader opens that device but no key layout of the image maps it (nothing in /system/usr/keylayout is
- * named for volumectrl@0), so on stock the knob changes nothing; here a turn becomes the very steps the volume keys make
- * (handler.volume, which is main.c's on_volume: 10 %, the tone, Home Assistant told).
+ * named for volumectrl@0), so on stock the knob changes nothing; here a turn becomes what handler.volume makes of it
+ * (main.c's on_volume): on a model whose volume control is a knob, one percentage point and no sound at all; everywhere else
+ * the step of a volume key - a decade, with its tone.
  *
  * Deltas are coalesced per frame (SYN_REPORT), and the knob is endless: no clicks, no end stops, so there is no position to
  * read - only pulses, of which board.rotary_per_step makes one step, and what is left over under a step waits for the next
  * pulses so that slow turning is not lost.  A single frame is held to two steps' worth of pulses: that still carries a
  * spinning hand (one fills frames back to back), and it keeps the driver's rollover - the tree sets linux,rollover, so when
- * its own position counter runs out the last delta is huge - from becoming a hundred steps.
+ * its own position counter runs out the last delta is huge - from becoming a hundred steps.  It guards against a driver gone
+ * strange only: what an Amp's knob measured was one pulse a frame with per 1 (docs/re-kyanite.md), so no turn of a hand comes
+ * near it, and there is nothing to spare the eye or ear of - points make no sound and this model has one LED.
  *
  * Which axis carries the turns is learned from the device: the Amp declares REL_X and REL_Y both (its tree names the
  * axis "volumectrl", which mainline's rotary-encoder maps to neither), so the first one to move is taken as the knob's
@@ -361,14 +364,20 @@ static void *rotary_reader(void *arg)
     const struct input *in = arg; int fd = in->fd;
     struct input_event ev;
     int per = board.rotary_per_step > 0 ? board.rotary_per_step : 1, invert = board.rotary_invert, axis = -1, key_told = 0;
+    int points = board.rotary_points;                 /* a turn of this knob is no press of a key: main.c moves one point, silent */
     long acc = 0;
-    const char *tune = getenv("HASSMIC_ROTARY");      /* "<pulses a step>[:<inverted>]": tuned on the unit as its knob is measured */
-    if (tune) { int iv; if (sscanf(tune, "%d:%d", &per, &iv) == 2) invert = iv; else sscanf(tune, "%d", &per); }
+    const char *tune = getenv("HASSMIC_ROTARY");      /* "<pulses a step>[:<inverted>[:<points>]]": all three are what a knob is tuned to on the
+                                                        unit as its trace is read (docs/re-kyanite.md), so none of them wants a rebuild */
+    if (tune) { int iv = -1, pt = -1;
+        if (sscanf(tune, "%d:%d:%d", &per, &iv, &pt) == 3) { invert = iv; points = pt; }
+        else if (sscanf(tune, "%d:%d", &per, &iv) == 2) invert = iv;
+        else sscanf(tune, "%d", &per); }
     if (per < 1) per = 1;
     grab(in);                                         /* no key of ours can be down here: only REL_*, so this never waits */
     /* nothing is claimed about which way a hand turns: an inverted board means its counts come in the other sense than the
      * driver's positive one, which on the Amp is what makes clockwise raise it (clockwise reports negative REL_X there) */
-    fprintf(stderr, "knob: %s, %d pulse%s a step%s\n", in->dev, per, per == 1 ? "" : "s", invert ? ", its counts turned" : "");
+    fprintf(stderr, "knob: %s, %d pulse%s a %s%s\n", in->dev, per, per == 1 ? "" : "s", points ? "point" : "step",
+            invert ? ", its counts turned" : "");
     while (read(fd, &ev, sizeof ev) == sizeof ev) {
         if (ev.type == EV_REL && (ev.code == REL_X || ev.code == REL_Y || ev.code == REL_WHEEL) && ev.value) {
             if (axis < 0) {
@@ -390,12 +399,14 @@ static void *rotary_reader(void *arg)
             if (ev.value == 1 && !key_told) { key_told = 1; fprintf(stderr, "knob: pressed too (code %d), which nothing does with yet\n", ev.code); }
         } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
             long n = acc / per;                                   /* whole steps this frame's pulses add up to */
-            if (n > 3) n = 3; else if (n < -3) n = -3;            /* the ring's animation and its tone cannot show more a frame */
+            /* no hand covers four steps between two SYN_REPORTs; where the control is a knob a step is a point rather than a
+               decade, so the same guard keeps a driver gone strange to a few percent of the volume */
+            if (n > 3) n = 3; else if (n < -3) n = -3;
             long left = acc - n * per;                            /* what does not make a step yet: waits for the next pulses */
             if (knob_trace() && (n || left)) fprintf(stderr, "knob %lld: %+ld step%s, %ld pulse%s left over\n",
                                                      knob_now_ms(), n, n == 1 || n == -1 ? "" : "s", left, left == 1 ? "" : "s");
-            for (long i = 0; i < n && handler.volume; i++) handler.volume(1);
-            for (long i = 0; i > n && handler.volume; i--) handler.volume(-1);
+            for (long i = 0; i < n && handler.volume; i++) handler.volume(1, points);
+            for (long i = 0; i > n && handler.volume; i--) handler.volume(-1, points);
             acc = left;
         }
     }

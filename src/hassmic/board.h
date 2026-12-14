@@ -46,8 +46,13 @@ struct board {
                                        Link Amp's front knob: the kernel counts its pulses (volumectrl@0, REL_X/REL_Y) and Amazon's
                                        InputReader opens it, but no key layout maps it (nothing in /system/usr/keylayout names it),
                                        so on stock it goes nowhere - buttons.c takes the deltas as volume steps itself */
-    int rotary_per_step;            /* with rotary: pulses of the knob that make one 10 % step; 0 = 1.  The kernel driver counts
-                                       every pulse, and a detent can carry more than one (measured per model) */
+    int rotary_per_step;            /* with rotary: pulses of the knob that make one step; 0 = 1.  The kernel driver counts
+                                       every pulse, and a detent can carry more than one (measured per model).  With
+                                       rotary_points it is instead how many pulses make up one percentage point */
+    int rotary_points;              /* the knob here is a Hi-Fi's volume control rather than two keys in disguise: a turn moves
+                                       the volume by single percentage points and makes no sound at all (buttons.c hands it over
+                                       with each turn, main.c's on_volume acts on it; A model with
+                                       volume keys is untouched by it: those still move by decades with a beep */
     int rotary_invert;              /* 1: turning the knob clockwise lowers the volume (which way its pulses run is measured) */
 
     /* Bluetooth: raw HCI (H4) character device, the init service that owns it in stock, where the address is stored */
